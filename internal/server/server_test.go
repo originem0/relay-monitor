@@ -249,8 +249,9 @@ func TestSummarizeProviderResultsCountsOKSeparately(t *testing.T) {
 
 func TestAuthoritativeProviderStateRejectsPartialFullRun(t *testing.T) {
 	replaceCurrent, updateProvider := authoritativeProviderState(checker.ModeFull, &checker.ProviderResult{
-		Provider:    "relay",
-		ModelsFound: 3,
+		Provider:      "relay",
+		ModelsFound:   3,
+		ModelsPlanned: 3,
 		Results: []checker.TestResult{
 			{Model: "m1", Status: "ok", Correct: true},
 			{Model: "m2", Status: "ok", Correct: true},
@@ -258,6 +259,24 @@ func TestAuthoritativeProviderStateRejectsPartialFullRun(t *testing.T) {
 	})
 	if replaceCurrent || updateProvider {
 		t.Fatalf("partial full run should not mutate current state: replace=%v update=%v", replaceCurrent, updateProvider)
+	}
+}
+
+// A per-provider cap makes ModelsPlanned smaller than ModelsFound. Such a run
+// still covers everything it tracks, so it stays authoritative — otherwise
+// capping would freeze the snapshot forever and every row would age out at 48h.
+func TestAuthoritativeProviderStateAcceptsCappedRun(t *testing.T) {
+	replaceCurrent, updateProvider := authoritativeProviderState(checker.ModeFull, &checker.ProviderResult{
+		Provider:      "relay",
+		ModelsFound:   276,
+		ModelsPlanned: 2,
+		Results: []checker.TestResult{
+			{Model: "m1", Status: "ok", Correct: true},
+			{Model: "m2", Status: "ok", Correct: true},
+		},
+	})
+	if !replaceCurrent || !updateProvider {
+		t.Fatalf("capped run should be authoritative: replace=%v update=%v", replaceCurrent, updateProvider)
 	}
 }
 
@@ -341,6 +360,57 @@ func TestTriggerSingleCheckConflictsWithRunningCheck(t *testing.T) {
 
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want 409 while a check is running", rec.Code)
+	}
+}
+
+// The scheduler's check callback calls ProvidersSnapshot on every tick rather
+// than closing over the slice passed to New. This test locks the half of that
+// contract that lives here: mutations made through the handlers must be visible
+// in the snapshot. Without it, scheduled checks ran against a boot-time copy —
+// using revoked credentials and skipping stations added after startup, which
+// then expired out of current_results 48h later and never came back.
+func TestProvidersSnapshotReflectsLiveMutations(t *testing.T) {
+	st, err := store.New(filepath.Join(t.TempDir(), "relay-monitor.db"))
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.ProvidersFile = filepath.Join(t.TempDir(), "providers.json")
+	srv, err := New(cfg, st, nil, []provider.Provider{
+		{Name: "relay-a", BaseURL: "https://a.example/v1", APIKey: "old-key"},
+		{Name: "relay-b", BaseURL: "https://b.example/v1", APIKey: "k2"},
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+
+	// A rotated credential must reach the next scheduled check.
+	form := url.Values{"api_key": {"rotated-key"}}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/providers/relay-a/edit", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetPathValue("name", "relay-a")
+	editRec := httptest.NewRecorder()
+	srv.handleEditProvider(editRec, req)
+	if editRec.Code != http.StatusOK {
+		t.Fatalf("edit provider failed: %d %s", editRec.Code, editRec.Body.String())
+	}
+
+	// A deleted station must stop being checked.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/providers/relay-b", nil)
+	delReq.SetPathValue("name", "relay-b")
+	srv.handleDeleteProvider(httptest.NewRecorder(), delReq)
+
+	snapshot := srv.ProvidersSnapshot()
+	if len(snapshot) != 1 {
+		t.Fatalf("snapshot has %d providers, want 1 after delete: %+v", len(snapshot), snapshot)
+	}
+	if snapshot[0].Name != "relay-a" {
+		t.Fatalf("snapshot kept the wrong provider: %s", snapshot[0].Name)
+	}
+	if snapshot[0].APIKey != "rotated-key" {
+		t.Fatalf("APIKey = %q, want the rotated value visible to the scheduler", snapshot[0].APIKey)
 	}
 }
 

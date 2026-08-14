@@ -16,7 +16,7 @@ type ChatResponse struct {
 type TestResult struct {
 	Model        string `json:"model"`
 	Vendor       string `json:"vendor"`
-	Status       string `json:"status"`       // "ok" | "error"
+	Status       string `json:"status"` // "ok" | "error"
 	Correct      bool   `json:"correct"`
 	Answer       string `json:"answer,omitempty"`
 	LatencyMs    int64  `json:"latency_ms"`
@@ -38,8 +38,8 @@ type FingerprintResult struct {
 	Model         string                       `json:"model"`
 	Vendor        string                       `json:"vendor"`
 	Provider      string                       `json:"provider,omitempty"`
-	Answers       map[string]FingerprintAnswer  `json:"answers"`
-	Scores        map[string][2]int            `json:"scores"`        // "L1" -> [correct, total]
+	Answers       map[string]FingerprintAnswer `json:"answers"`
+	Scores        map[string][2]int            `json:"scores"` // "L1" -> [correct, total]
 	GateFailed    bool                         `json:"gate_failed"`
 	SelfID        SelfIDResult                 `json:"self_id"`
 	TotalScore    int                          `json:"total_score"`
@@ -57,9 +57,15 @@ type SelfIDResult struct {
 
 // ProviderResult aggregates test outcomes for a single relay provider.
 type ProviderResult struct {
-	Provider   string       `json:"provider"`
-	BaseURL    string       `json:"base_url"`
-	ModelsFound int         `json:"models_found"`
-	Error      string       `json:"error,omitempty"`
-	Results    []TestResult `json:"results"`
+	Provider string `json:"provider"`
+	BaseURL  string `json:"base_url"`
+	// ModelsFound is how many chat models the station advertises after skip
+	// filtering — what it claims to offer, not what we tested.
+	ModelsFound int `json:"models_found"`
+	// ModelsPlanned is how many of those this run set out to test. Equal to
+	// ModelsFound for an uncapped full check; smaller under quick mode or a
+	// per-provider cap. Completeness is measured against this.
+	ModelsPlanned int          `json:"models_planned"`
+	Error         string       `json:"error,omitempty"`
+	Results       []TestResult `json:"results"`
 }

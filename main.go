@@ -122,9 +122,10 @@ func main() {
 
 	// Create engine
 	engine := &checker.Engine{
-		Client:          checker.NewClient(cfg.SSLVerify),
-		MaxConcurrency:  cfg.MaxConcurrency,
-		RequestInterval: cfg.RequestInterval.Duration,
+		Client:               checker.NewClient(cfg.SSLVerify),
+		MaxConcurrency:       cfg.MaxConcurrency,
+		RequestInterval:      cfg.RequestInterval.Duration,
+		MaxModelsPerProvider: cfg.MaxModelsPerProvider,
 	}
 
 	// Context with Ctrl+C handling
@@ -261,21 +262,25 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 				}
 			}
 			caps, _ := st.GetAllCapabilities()
-			p.RebuildTable(results, dbProviders, providers, fpMap, caps)
+			p.RebuildTable(results, dbProviders, srv.ProvidersSnapshot(), fpMap, caps)
 			log.Printf("[proxy] routing table loaded: %d models", len(p.Table().Models()))
 		} else {
 			// No authoritative snapshot yet — run a full warmup so current_results starts from a real snapshot.
 			log.Printf("[proxy] no check data, running warmup check...")
 			go func() {
-				srv.RunCheckAndStore(ctx, providers, "warmup", checker.ModeFull)
+				srv.RunCheckAndStore(ctx, srv.ProvidersSnapshot(), "warmup", checker.ModeFull)
 			}()
 		}
 		log.Printf("Proxy: http://%s/v1", cfg.Listen)
 	}
 
-	// Create scheduler: 8h interval, full test (not quick)
+	// Create scheduler: 8h interval, full test (not quick).
+	// The callback re-reads the live provider list on every tick. Closing over
+	// the startup slice would freeze the scheduler on a snapshot taken at boot,
+	// so anything added, edited, disabled or deleted through the dashboard would
+	// never reach a scheduled check until the process restarted.
 	sched := scheduler.New(cfg.CheckInterval.Duration, func(sctx context.Context) {
-		srv.RunCheckAndStore(sctx, providers, "scheduled", checker.ModeFull)
+		srv.RunCheckAndStore(sctx, srv.ProvidersSnapshot(), "scheduled", checker.ModeFull)
 	})
 	srv.SetScheduler(sched)
 

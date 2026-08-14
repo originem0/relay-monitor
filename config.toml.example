@@ -6,6 +6,9 @@ check_interval = "8h"              # 定时巡检间隔
 retention_days = 7                 # 历史/事件保留天数（<1 时回退默认值 7）
 max_concurrency = 16               # 并发检测站点数（<1 时回退默认值 16）
 request_interval = "2s"            # 站内模型间隔
+max_models_per_provider = 40       # 单站单轮最多检测的模型数（0 = 不限制）
+                                   # 按厂商轮转取每家最强的若干个，每轮固定同一批；
+                                   # 超出的模型不进快照，也不参与路由
 ssl_verify = true                  # SSL 证书验证（默认开启；仅在自签证书站点上关闭）
 data_dir = "./data"                # SQLite 数据目录
 balance_threshold = 5.0            # 余额告警阈值

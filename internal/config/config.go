@@ -41,17 +41,21 @@ type ProxyConfig struct {
 
 // AppConfig holds all application settings.
 type AppConfig struct {
-	Listen           string      `toml:"listen"`
-	CheckInterval    Duration    `toml:"check_interval"`
-	RetentionDays    int         `toml:"retention_days"`
-	MaxConcurrency   int         `toml:"max_concurrency"`
-	RequestInterval  Duration    `toml:"request_interval"`
-	SSLVerify        bool        `toml:"ssl_verify"`
-	DataDir          string      `toml:"data_dir"`
-	BalanceThreshold float64     `toml:"balance_threshold"`
-	ProvidersFile    string      `toml:"providers_file"`
-	ExternalURL      string      `toml:"external_url"`
-	Proxy            ProxyConfig `toml:"proxy"`
+	Listen           string   `toml:"listen"`
+	CheckInterval    Duration `toml:"check_interval"`
+	RetentionDays    int      `toml:"retention_days"`
+	MaxConcurrency   int      `toml:"max_concurrency"`
+	RequestInterval  Duration `toml:"request_interval"`
+	SSLVerify        bool     `toml:"ssl_verify"`
+	DataDir          string   `toml:"data_dir"`
+	BalanceThreshold float64  `toml:"balance_threshold"`
+	ProvidersFile    string   `toml:"providers_file"`
+	ExternalURL      string   `toml:"external_url"`
+	// MaxModelsPerProvider caps models tested per station per run; 0 disables
+	// the cap. Guards against one relay with a huge catalog dominating (and
+	// getting hammered by) every check.
+	MaxModelsPerProvider int         `toml:"max_models_per_provider"`
+	Proxy                ProxyConfig `toml:"proxy"`
 }
 
 // DefaultConfig returns an AppConfig with sensible defaults.
@@ -66,6 +70,9 @@ func DefaultConfig() *AppConfig {
 		DataDir:          ".",
 		BalanceThreshold: 5.0,
 		ProvidersFile:    "providers.json",
+		// 40 keeps every station's flagship lineup while cutting a 276-model
+		// catalog to a sane share of the run. Set 0 to test everything.
+		MaxModelsPerProvider: 40,
 		Proxy: ProxyConfig{
 			RequestTimeout:         Duration{30 * time.Second},
 			StreamFirstByteTimeout: Duration{30 * time.Second},
@@ -107,6 +114,11 @@ func LoadConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.RequestInterval.Duration < 0 {
 		cfg.RequestInterval.Duration = 0
+	}
+	// A negative cap is meaningless; treat it as the explicit "no cap" value
+	// rather than silently testing zero models per provider.
+	if cfg.MaxModelsPerProvider < 0 {
+		cfg.MaxModelsPerProvider = 0
 	}
 
 	return cfg, nil

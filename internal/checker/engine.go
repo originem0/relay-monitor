@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"net/http"
 	"sort"
 	"strings"
@@ -17,10 +16,14 @@ import (
 
 // Engine orchestrates model testing across providers.
 type Engine struct {
-	Client            *http.Client
-	MaxConcurrency    int
-	RequestInterval   time.Duration
-	MaxModelsPerCheck int // 0 = no limit; >0 = randomly sample this many flagships per provider
+	Client          *http.Client
+	MaxConcurrency  int
+	RequestInterval time.Duration
+	// MaxModelsPerProvider caps how many models are tested on a single provider
+	// per run (0 = no cap). The cap is deterministic — the same models every
+	// round, see provider.SelectTracked — so the snapshot stays complete for
+	// what it tracks instead of decaying under the 48h staleness sweep.
+	MaxModelsPerProvider int
 }
 
 // CheckMode controls what gets tested.
@@ -246,18 +249,29 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 			models = append(models, m)
 		}
 		sort.Strings(models)
+	}
 
-		// Cap the number of models tested per run to limit request volume.
-		// When capped, shuffle and take the first N so coverage rotates across runs.
-		if e.MaxModelsPerCheck > 0 && len(models) > e.MaxModelsPerCheck {
-			rand.Shuffle(len(models), func(i, j int) { models[i], models[j] = models[j], models[i] })
-			models = models[:e.MaxModelsPerCheck]
-			sort.Strings(models) // re-sort for stable log output
-			logFn(fmt.Sprintf("%s: %d models found, testing %d/%d flagships (capped)", p.Name, len(filtered), len(models), len(flagships)))
-		} else {
-			logFn(fmt.Sprintf("%s: %d models found, testing %d flagships", p.Name, len(filtered), len(models)))
-		}
-	} else {
+	// Bound how hard a single station gets hit per run. One relay advertising
+	// hundreds of models otherwise dominates the whole check — and it is usually
+	// the low-quality catalogs that are longest.
+	capped := false
+	if e.MaxModelsPerProvider > 0 && len(models) > e.MaxModelsPerProvider {
+		models = provider.SelectTracked(models, e.MaxModelsPerProvider)
+		capped = true
+	}
+
+	// ModelsPlanned, not ModelsFound, is what snapshot authority is judged
+	// against: a capped run still covers everything it claims to track, whereas
+	// an interrupted run returns fewer results than it planned and must not be
+	// allowed to replace the snapshot.
+	result.ModelsPlanned = len(models)
+
+	switch {
+	case capped:
+		logFn(fmt.Sprintf("%s: %d models found, tracking top %d", p.Name, len(filtered), len(models)))
+	case mode == ModeQuick:
+		logFn(fmt.Sprintf("%s: %d models found, testing %d flagships", p.Name, len(filtered), len(models)))
+	default:
 		logFn(fmt.Sprintf("%s: %d models, full test", p.Name, len(models)))
 	}
 

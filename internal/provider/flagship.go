@@ -173,6 +173,61 @@ func PickTopModelsPerVendor(models []string, n int) []VendorModel {
 	return result
 }
 
+// SelectTracked narrows a provider's advertised model list to the subset the
+// monitor actually tracks, capped at limit (0 or a list already within the cap
+// returns everything). Selection is round-robin across vendors — every vendor's
+// best model is taken before any vendor's second-best — so a station advertising
+// 200 OpenAI variants can't crowd out the single Claude model it also offers.
+//
+// It is deliberately deterministic rather than a rotating random sample.
+// current_results is a strict replacement of the previous snapshot and Cleanup
+// expires any row not refreshed within maxStaleAge (48h), so with an 8h cadence
+// a sampled model gets at most 6 chances to be picked before it ages out. On a
+// 276-model station any useful cap would therefore expire most of the catalog.
+// A stable top-N is re-tested every single round and never expires; models
+// outside it are dropped from the snapshot outright, which is the honest
+// representation of "these are the models we track on this station".
+func SelectTracked(models []string, limit int) []string {
+	out := make([]string, len(models))
+	copy(out, models)
+	if limit <= 0 || len(out) <= limit {
+		return out
+	}
+
+	byVendor := make(map[string][]string)
+	for _, m := range models {
+		v := IdentifyVendor(m)
+		byVendor[v] = append(byVendor[v], m)
+	}
+	vendors := make([]string, 0, len(byVendor))
+	for v := range byVendor {
+		vendors = append(vendors, v)
+		sortFlagshipCandidates(byVendor[v])
+	}
+	sort.Strings(vendors)
+
+	selected := make([]string, 0, limit)
+	for round := 0; len(selected) < limit; round++ {
+		exhausted := true
+		for _, v := range vendors {
+			mlist := byVendor[v]
+			if round >= len(mlist) {
+				continue
+			}
+			exhausted = false
+			selected = append(selected, mlist[round])
+			if len(selected) == limit {
+				break
+			}
+		}
+		if exhausted {
+			break
+		}
+	}
+	sort.Strings(selected)
+	return selected
+}
+
 // tierPattern maps a model name substring to an expected tier and minimum score.
 type tierPattern struct {
 	pattern  string

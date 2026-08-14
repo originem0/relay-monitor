@@ -106,8 +106,12 @@
 
         es.addEventListener('check_completed', function(e) {
             panel.style.display = 'none';
+            // Show the outcome before reloading. A single-station check reports
+            // whether its results were adopted here, which the refreshed page
+            // alone cannot convey.
+            statusText.innerHTML = '<span style="color:var(--accent)">&#9679; ' + escapeSSE(e.data) + '</span>';
             if (reloadTimer) clearTimeout(reloadTimer);
-            reloadTimer = setTimeout(function() { location.reload(); }, 500);
+            reloadTimer = setTimeout(function() { location.reload(); }, 1500);
         });
 
         es.onerror = function() {
