@@ -1,17 +1,17 @@
 {{template "layout.html" .}}
 {{define "content"}}
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
-    <h2>指纹鉴别</h2>
+    <h2>能力回归</h2>
     <div style="display:flex;gap:10px;align-items:center">
         <button class="btn btn-primary" id="fp-btn" hx-post="/api/v1/fingerprint/trigger" hx-swap="none"
-                hx-on::after-request="if(event.detail.xhr.status===409){var b=document.getElementById('fp-btn');b.textContent='检测正在进行中...';b.disabled=true;setTimeout(function(){b.textContent='运行指纹检测';b.disabled=false},3000)}">运行指纹检测</button>
+                hx-on::after-request="if(event.detail.xhr.status===409){var b=document.getElementById('fp-btn');b.textContent='检测正在进行中...';b.disabled=true;setTimeout(function(){b.textContent='运行能力回归';b.disabled=false},3000)}">运行能力回归</button>
     </div>
 </div>
 
 <details class="fingerprint-info" open>
     <summary>检测原理</summary>
     <div class="info-body">
-        <p>向每个模型发送 <strong>10 道分层数学/推理题</strong>，对比实际得分与该模型声称档次的期望最低分，判断模型是否被降级或替换。</p>
+        <p>向每个模型发送 <strong>10 道分层数学/推理题</strong>，记录有效题数、答案和厂商自述，供相同站点与模型跨轮复测。</p>
 
         <div class="info-grid">
             <div class="info-card">
@@ -26,10 +26,10 @@
             <div class="info-card">
                 <h4>判定逻辑</h4>
                 <table class="info-table">
-                    <tr><td class="verdict-badge verdict-genuine">GENUINE</td><td>得分 ≥ 期望值，模型可信</td></tr>
-                    <tr><td class="verdict-badge verdict-plausible">PLAUSIBLE</td><td>略低于期望，可能网络波动</td></tr>
-                    <tr><td class="verdict-badge verdict-suspected">SUSPECTED</td><td>明显低于期望，疑似降级</td></tr>
-                    <tr><td class="verdict-badge verdict-fake">LIKELY FAKE</td><td>得分远低于期望，大概率假冒</td></tr>
+                    <tr><td class="verdict-badge verdict-genuine">达到基线</td><td>得分 ≥ 期望值，本轮样本达到期望值</td></tr>
+                    <tr><td class="verdict-badge verdict-plausible">接近基线</td><td>略低于期望，可能网络波动</td></tr>
+                    <tr><td class="verdict-badge verdict-suspected">低于基线</td><td>明显低于期望，需要复测</td></tr>
+                    <tr><td class="verdict-badge verdict-fake">低分</td><td>得分远低于期望，需要复测</td></tr>
                     <tr><td class="verdict-badge verdict-fail">FAIL</td><td>连 L1 门槛都过不了</td></tr>
                     <tr><td class="verdict-badge verdict-mismatch">MISMATCH</td><td>自我认知与声称厂商不符</td></tr>
                 </table>
@@ -77,8 +77,8 @@
                 <td>{{.L4}}</td>
                 <td><strong>{{.TotalScore}}</strong></td>
                 <td>{{.ExpectedTier}} (≥{{.ExpectedMin}})</td>
-                <td><span class="verdict-badge {{.VerdictClass}}">{{.Verdict}}</span></td>
-                <td title="{{.SelfIDDetail}}">{{.SelfIDVerdict}}</td>
+                <td><span class="verdict-badge {{.VerdictClass}}">{{assessment .Verdict}}</span></td>
+                <td title="{{.SelfIDDetail}}">{{.SelfIDVerdict}}{{if .Answers}}<details><summary>逐题答案</summary>{{range .Answers}}<p>{{.}}</p>{{end}}</details>{{end}}</td>
             </tr>
             {{end}}
         </tbody>

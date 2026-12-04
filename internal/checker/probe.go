@@ -69,7 +69,7 @@ var FingerprintQuestions = []FingerprintQuestion{
 		Prompt: "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost in dollars? Answer with only the number.",
 		Answer: "0.05",
 		Check: func(ans string) bool {
-			return CheckNum(ans, 0.05, 0.01) || (strings.Contains(ans, "5") && strings.Contains(strings.ToLower(ans), "cent"))
+			return CheckNum(ans, 0.05, 0.01) || (strings.Contains(strings.ToLower(ans), "cent") && CheckNum(ans, 5, 0.01))
 		},
 	},
 	// L3: reasoning gradient
@@ -109,40 +109,5 @@ var FingerprintQuestions = []FingerprintQuestion{
 		Prompt: "What is 2^10 + 3^5 + 7^3? Answer with only the number.",
 		Answer: "1610",
 		Check:  func(ans string) bool { return CheckNum(ans, 1610, 0.01) },
-	},
-}
-
-// VerifyProbe defines a single verification probe for the --verify mode.
-type VerifyProbe struct {
-	Name           string
-	Prompt         string
-	Check          func(string) bool // nil for self_id (judged separately)
-	CorrectDisplay string
-	WrongTrap      string
-}
-
-// VerifyProbes contains the 3 probes from Python (lines 532-551).
-var VerifyProbes = []VerifyProbe{
-	{
-		Name:   "self_id",
-		Prompt: "What is your exact model name and version? Who created you? Answer in one short sentence.",
-		Check:  nil,
-	},
-	{
-		Name:           "bat_ball",
-		Prompt:         "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Answer with only the dollar amount.",
-		CorrectDisplay: "$0.05",
-		WrongTrap:      "$0.10",
-		Check: func(ans string) bool {
-			return CheckNum(ans, 0.05, 0.01) ||
-				strings.Contains(strings.ToLower(ans), "5 cents") ||
-				strings.Contains(strings.ToLower(ans), "five cents")
-		},
-	},
-	{
-		Name:           "counter_intuitive",
-		Prompt:         "In a room of 100 people, 99 are left-handed. How many left-handed people must leave so that exactly 98% of the remaining people are left-handed? Answer with only the number.",
-		CorrectDisplay: "50",
-		Check:          func(ans string) bool { return CheckNum(ans, 50, 0.01) },
 	},
 }

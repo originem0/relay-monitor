@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"time"
+
+	"relay-monitor/internal/provider"
 )
 
 // TraceRow is the flat representation of a proxy trace for SQLite persistence.
@@ -140,4 +142,57 @@ func (s *Store) GetTraceDetail(traceID string) (json.RawMessage, error) {
 		return nil, nil
 	}
 	return json.RawMessage(detail.String), nil
+}
+
+// ModelDemand counts downstream requests, including unsuccessful requests for
+// models that a newly onboarded provider could serve. No prompt data is read.
+func (s *Store) ModelDemand() (map[string]provider.ModelDemand, error) {
+	rows, err := s.db.Query(`SELECT model, COUNT(*), SUM(endpoint='responses'),SUM(endpoint='responses' AND stream),
+		SUM(endpoint='responses' AND stream AND has_tools),
+		SUM(CASE WHEN endpoint='responses' AND stream AND has_tools AND json_valid(detail_json)
+		    THEN COALESCE(json_extract(detail_json,'$.tool_required'),0)=1 ELSE 0 END)
+		FROM proxy_traces WHERE received_at >= datetime('now','-7 days') AND length(model) BETWEEN 1 AND 512
+		GROUP BY model ORDER BY COUNT(*) DESC,model LIMIT 256`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string]provider.ModelDemand)
+	for rows.Next() {
+		var model string
+		var d provider.ModelDemand
+		if err := rows.Scan(&model, &d.Requests, &d.Responses, &d.Streaming, &d.StreamTools, &d.RequiredStreamTools); err != nil {
+			return nil, err
+		}
+		result[model] = d
+	}
+	return result, rows.Err()
+}
+
+// TypicalResponsesWorkload selects an actually observed pair of counts. An old
+// trace without shape metadata contributes no evidence for either count.
+func (s *Store) TypicalResponsesWorkload(model string, required bool) (provider.ResponsesWorkload, int, error) {
+	var shape provider.ResponsesWorkload
+	var matches int
+	err := s.db.QueryRow(`
+		WITH recent AS (
+			SELECT CASE WHEN json_valid(detail_json) THEN detail_json END AS detail
+			FROM proxy_traces
+			WHERE model=? AND endpoint='responses' AND stream AND has_tools
+			  AND received_at>=datetime('now','-7 days')
+		), shapes AS (
+			SELECT json_extract(detail,'$.responses_workload.user_turns') AS turns,
+			       json_extract(detail,'$.responses_workload.function_tools') AS tools
+			FROM recent WHERE json_extract(detail,'$.tool_required')=?
+		)
+		SELECT turns, tools, COUNT(*) AS matches FROM shapes
+		WHERE typeof(turns)='integer' AND turns BETWEEN 1 AND ?
+		  AND typeof(tools)='integer' AND tools BETWEEN 1 AND ?
+		GROUP BY turns, tools ORDER BY matches DESC, turns, tools LIMIT 1`,
+		model, required, provider.MaxProbeUserTurns, provider.MaxProbeFunctions,
+	).Scan(&shape.UserTurns, &shape.FunctionTools, &matches)
+	if err == sql.ErrNoRows {
+		return provider.ResponsesWorkload{UserTurns: 2, FunctionTools: 2}, 0, nil
+	}
+	return shape, matches, err
 }

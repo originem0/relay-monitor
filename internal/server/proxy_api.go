@@ -7,6 +7,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -16,6 +17,17 @@ import (
 	"relay-monitor/internal/store"
 )
 
+func (s *Server) proxyEndpoint() string {
+	if s.cfg.ExternalURL != "" {
+		return strings.TrimRight(s.cfg.ExternalURL, "/") + "/v1"
+	}
+	host, port, err := net.SplitHostPort(s.cfg.Listen)
+	if err == nil && (host == "" || net.ParseIP(host).IsUnspecified()) {
+		return "http://" + net.JoinHostPort("127.0.0.1", port) + "/v1"
+	}
+	return "http://" + s.cfg.Listen + "/v1"
+}
+
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	data := s.basePageData("Proxy")
 
@@ -23,7 +35,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		pageData
 		ProxyEnabled  bool
 		ProxyEndpoint string
-		ProxyAPIKey   string
 		ProxyWarming  bool
 		ProxyModels   []proxyModelStat
 		ProxyCoverage []proxyProviderStat
@@ -40,13 +51,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if s.proxy != nil {
 		cfg := s.proxy.Config()
 		pd.ProxyEnabled = cfg.Enabled
-		if s.cfg.ExternalURL != "" {
-			pd.ProxyEndpoint = strings.TrimRight(s.cfg.ExternalURL, "/") + "/v1"
-		} else {
-			pd.ProxyEndpoint = fmt.Sprintf("http://%s/v1", s.cfg.Listen)
-		}
-		pd.ProxyAPIKey = cfg.APIKey
-		pd.ProxyWarming = !s.proxy.Table().Ready()
+		pd.ProxyEndpoint = s.proxyEndpoint()
+		pd.ProxyWarming = s.proxy.Warming()
 
 		// Aggregate stats
 		snap := s.proxy.Stats().Snapshot()
@@ -189,20 +195,22 @@ func (s *Server) handleProxyStats(w http.ResponseWriter, r *http.Request) {
 	if debugModel := r.URL.Query().Get("debug"); debugModel != "" {
 		scores := s.proxy.Table().DebugScores(debugModel)
 		type entry struct {
-			Provider           string  `json:"provider"`
-			Score              float64 `json:"score"`
-			LatencyMs          int64   `json:"latency_ms"`
-			Format             string  `json:"format"`
-			MatchRank          int     `json:"match_rank,omitempty"`
-			BreakerState       string  `json:"breaker_state,omitempty"`
-			Requests           int64   `json:"requests,omitempty"`
-			Errors             int64   `json:"errors,omitempty"`
-			ErrorRate          float64 `json:"error_rate,omitempty"`
-			ChatStreaming      *bool   `json:"chat_streaming,omitempty"`
-			ChatToolUse        *bool   `json:"chat_tool_use,omitempty"`
-			ResponsesBasic     *bool   `json:"responses_basic,omitempty"`
-			ResponsesStreaming *bool   `json:"responses_streaming,omitempty"`
-			ResponsesToolUse   *bool   `json:"responses_tool_use,omitempty"`
+			Provider               string  `json:"provider"`
+			Score                  float64 `json:"score"`
+			LatencyMs              int64   `json:"latency_ms"`
+			Format                 string  `json:"format"`
+			MatchRank              int     `json:"match_rank,omitempty"`
+			BreakerState           string  `json:"breaker_state,omitempty"`
+			Requests               int64   `json:"requests,omitempty"`
+			Errors                 int64   `json:"errors,omitempty"`
+			ErrorRate              float64 `json:"error_rate,omitempty"`
+			ChatStreaming          *bool   `json:"chat_streaming,omitempty"`
+			ChatToolUse            *bool   `json:"chat_tool_use,omitempty"`
+			ResponsesBasic         *bool   `json:"responses_basic,omitempty"`
+			ResponsesStreaming     *bool   `json:"responses_streaming,omitempty"`
+			ResponsesToolUse       *bool   `json:"responses_tool_use,omitempty"`
+			ResponsesOptionalTools *bool   `json:"responses_optional_tools,omitempty"`
+			ResponsesRequiredTools *bool   `json:"responses_required_tools,omitempty"`
 		}
 		staticOut := make([]entry, len(scores))
 		for i, sp := range scores {
@@ -215,7 +223,7 @@ func (s *Server) handleProxyStats(w http.ResponseWriter, r *http.Request) {
 				ChatToolUse:        sp.ChatToolUse,
 				ResponsesBasic:     sp.ResponsesBasic,
 				ResponsesStreaming: sp.ResponsesStreaming,
-				ResponsesToolUse:   sp.ResponsesToolUse,
+				ResponsesToolUse:   sp.ResponsesToolUse, ResponsesOptionalTools: sp.ResponsesOptionalTools, ResponsesRequiredTools: sp.ResponsesStreamTools,
 			}
 		}
 
@@ -272,7 +280,7 @@ func (s *Server) handleProxyStats(w http.ResponseWriter, r *http.Request) {
 				ChatToolUse:        candidate.ChatToolUse,
 				ResponsesBasic:     candidate.ResponsesBasic,
 				ResponsesStreaming: candidate.ResponsesStreaming,
-				ResponsesToolUse:   candidate.ResponsesToolUse,
+				ResponsesToolUse:   candidate.ResponsesToolUse, ResponsesOptionalTools: candidate.ResponsesOptionalTools, ResponsesRequiredTools: candidate.ResponsesStreamTools,
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -420,10 +428,14 @@ func (s *Server) handleRoutingExplain(w http.ResponseWriter, r *http.Request) {
 		req.Endpoint = "chat"
 	}
 
+	if req.Endpoint != "responses" && req.Endpoint != "chat" {
+		writeJSON(w, 400, map[string]string{"error": "invalid endpoint"})
+		return
+	}
 	reqs := proxy.RequestRequirements{
 		NeedsStreaming: req.Stream,
 		NeedsTools:     req.Tools,
-		NeedsToolCall:  req.Required,
+		NeedsToolCall:  req.Tools && req.Required,
 	}
 
 	explanation := s.proxy.Table().Explain(req.Model, req.Endpoint, reqs, s.proxy.Stats(), s.proxy.Breakers())

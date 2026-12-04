@@ -35,19 +35,16 @@ func shouldProbeResponsesCapability(model, providerFormat string) bool {
 		strings.HasPrefix(low, "o4")
 }
 
-// manualCheckTimeout bounds a manual single-station check now that it no longer
-// dies with the client request. Generous enough for a large catalog at the
-// configured request interval, bounded so a wedged upstream cannot hold the
-// global check flag forever.
-const manualCheckTimeout = 15 * time.Minute
-
 const capabilityRefreshInterval = 24 * time.Hour
 const capabilityProbeLimit = 6
 
 type capabilityProbeTarget struct {
-	Result        checker.TestResult
-	NeedChat      bool
-	NeedResponses bool
+	Result            checker.TestResult
+	NeedChat          bool
+	NeedResponses     bool
+	NeedStreamTools   bool
+	NeedOptionalTools bool
+	Demand            provider.ModelDemand
 }
 
 type providerRunSummary struct {
@@ -67,10 +64,13 @@ func chatCapabilityNeedsRefresh(row store.CapabilityRow) bool {
 }
 
 func responsesCapabilityNeedsRefresh(row store.CapabilityRow) bool {
-	if row.ResponsesBasic == nil || row.ResponsesStreaming == nil || row.ResponsesToolUse == nil {
+	if !row.ResponsesTestedAt.Valid || time.Since(row.ResponsesTestedAt.Time) >= capabilityRefreshInterval || row.ResponsesBasic == nil {
 		return true
 	}
-	return !row.ResponsesTestedAt.Valid || time.Since(row.ResponsesTestedAt.Time) >= capabilityRefreshInterval
+	if !*row.ResponsesBasic {
+		return false
+	}
+	return row.ResponsesStreaming == nil || row.ResponsesToolUse == nil
 }
 
 func summarizeProviderResults(results []checker.TestResult, providerErr string) providerRunSummary {
@@ -96,7 +96,7 @@ func summarizeProviderResults(results []checker.TestResult, providerErr string) 
 		}
 		summary.Health = ratio * 100
 	}
-	if providerErr != "" && summary.Models == 0 {
+	if providerErr != "" {
 		summary.Status = "error"
 		summary.ErrorMsg = providerErr
 	}
@@ -127,7 +127,7 @@ func capabilityModelPriority(model string) int {
 	}
 }
 
-func selectCapabilityProbeTargets(prov provider.Provider, results []checker.TestResult, existing []store.CapabilityRow, limit int) []capabilityProbeTarget {
+func selectCapabilityProbeTargets(prov provider.Provider, results []checker.TestResult, existing []store.CapabilityRow, demand map[string]provider.ModelDemand, limit int) []capabilityProbeTarget {
 	capByModel := make(map[string]store.CapabilityRow, len(existing))
 	for _, c := range existing {
 		capByModel[c.Model] = c
@@ -136,7 +136,8 @@ func selectCapabilityProbeTargets(prov provider.Provider, results []checker.Test
 	targets := make([]capabilityProbeTarget, 0, len(results))
 	seen := make(map[string]bool, len(results))
 	for _, r := range results {
-		if !r.Correct || seen[r.Model] {
+		d := demand[r.Model]
+		if (!r.Correct && d.StreamTools == 0) || seen[r.Model] {
 			continue
 		}
 		seen[r.Model] = true
@@ -153,23 +154,35 @@ func selectCapabilityProbeTargets(prov provider.Provider, results []checker.Test
 			needResponses = !hasCap || responsesCapabilityNeedsRefresh(capRow)
 		default:
 			needChat = prov.APIFormat != "responses" && (!hasCap || chatCapabilityNeedsRefresh(capRow))
-			needResponses = shouldProbeResponsesCapability(r.Model, prov.APIFormat) &&
+			needResponses = (d.Responses > 0 || shouldProbeResponsesCapability(r.Model, prov.APIFormat)) &&
 				(!hasCap || responsesCapabilityNeedsRefresh(capRow))
 		}
-		if !needChat && !needResponses {
+		needJoint := resolvedMode != provider.ClientModeClaudeCode && d.RequiredStreamTools > 0 && (capRow.ResponsesStreamTools == nil || !capRow.ResponsesStreamToolsAt.Valid || time.Since(capRow.ResponsesStreamToolsAt.Time) >= capabilityRefreshInterval)
+		needOptional := resolvedMode != provider.ClientModeClaudeCode && d.StreamTools > d.RequiredStreamTools && (capRow.ResponsesOptionalTools == nil || !capRow.ResponsesOptionalToolsAt.Valid || time.Since(capRow.ResponsesOptionalToolsAt.Time) >= capabilityRefreshInterval)
+		if !needChat && !needResponses && !needJoint && !needOptional {
 			continue
 		}
 
 		targets = append(targets, capabilityProbeTarget{
 			Result:        r,
 			NeedChat:      needChat,
-			NeedResponses: needResponses,
+			NeedResponses: needResponses, NeedStreamTools: needJoint, NeedOptionalTools: needOptional, Demand: d,
 		})
 	}
 
 	sort.SliceStable(targets, func(i, j int) bool {
 		a := targets[i]
 		b := targets[j]
+		aJoint, bJoint := a.NeedStreamTools || a.NeedOptionalTools, b.NeedStreamTools || b.NeedOptionalTools
+		if aJoint != bJoint {
+			return aJoint
+		}
+		if a.Demand.Watched != b.Demand.Watched {
+			return a.Demand.Watched
+		}
+		if a.Demand.Requests != b.Demand.Requests {
+			return a.Demand.Requests > b.Demand.Requests
+		}
 		if a.NeedResponses != b.NeedResponses {
 			return a.NeedResponses
 		}
@@ -191,7 +204,7 @@ func selectCapabilityProbeTargets(prov provider.Provider, results []checker.Test
 	return targets
 }
 
-func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, prov provider.Provider, providerID int64, results []checker.TestResult) {
+func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, prov provider.Provider, providerID int64, results []checker.TestResult, demand map[string]provider.ModelDemand) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -199,7 +212,7 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 	dbProv, err := s.store.GetProviderByName(prov.Name)
 	if err == nil && dbProv.Platform == "unknown" {
 		if platform := checker.DetectPlatform(ctx, s.engine.Client, prov.BaseURL); platform != "unknown" {
-			if err := s.store.UpdateProviderPlatform(providerID, platform); err != nil {
+			if err := s.withCurrentProvider(prov, func() error { return s.store.UpdateProviderPlatform(providerID, platform) }); err != nil {
 				log.Printf("[platform] %s: update error: %v", prov.Name, err)
 			}
 		}
@@ -211,15 +224,20 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 
 	if prov.AccessToken != "" {
 		bi, berr := checker.QueryBalance(ctx, s.engine.Client, prov.BaseURL, prov.AccessToken)
-		if berr != nil {
-			log.Printf("[balance] %s: error: %v", prov.Name, berr)
-		} else if bi != nil {
-			log.Printf("[balance] %s: quota=%.0f", prov.Name, bi.Remaining)
-			if err := s.store.UpdateProviderBalance(providerID, bi.Remaining); err != nil {
-				log.Printf("[balance] %s: update error: %v", prov.Name, err)
-			}
-		} else {
-			log.Printf("[balance] %s: no data (token may be invalid)", prov.Name)
+		var value *float64
+		reason := ""
+		switch {
+		case berr != nil:
+			reason = "余额查询失败"
+		case bi == nil:
+			reason = "令牌或余额数据不可用"
+		default:
+			value = &bi.Remaining
+		}
+		if err := s.withCurrentProvider(prov, func() error {
+			return s.store.ObserveBalance(providerID, value, reason)
+		}); err != nil {
+			log.Printf("[balance] %s: %v", prov.Name, err)
 		}
 	}
 
@@ -232,7 +250,7 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 		log.Printf("[capability] %s: load error: %v", prov.Name, err)
 		return
 	}
-	targets := selectCapabilityProbeTargets(prov, results, existingCaps, capabilityProbeLimit)
+	targets := selectCapabilityProbeTargets(prov, results, existingCaps, demand, capabilityProbeLimit)
 	if len(targets) == 0 {
 		return
 	}
@@ -255,10 +273,24 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 			return
 		}
 
+		for _, required := range []bool{false, true} {
+			if (required && !target.NeedStreamTools) || (!required && !target.NeedOptionalTools) {
+				continue
+			}
+			ok, _ := checker.ProbeResponsesStreamTools(ctx, s.engine.Client, prov.BaseURL, prov.APIKey, target.Result.Model, prov.ClientProfile(), required)
+			if ok != nil {
+				err := s.withCurrentProvider(prov, func() error { return s.store.UpsertStreamTools(providerID, target.Result.Model, required, *ok) })
+				if err != nil {
+					log.Printf("[capability] %s/%s: %v", prov.Name, target.Result.Model, err)
+				}
+			}
+		}
 		if target.NeedResponses {
-			caps := checker.ProbeResponsesCapabilities(ctx, s.engine.Client, prov.BaseURL, prov.APIKey, target.Result.Model, prov.ClientProfile())
+			caps := checker.ProbeResponsesCapabilities(ctx, s.engine.Client, prov.BaseURL, prov.APIKey, target.Result.Model, prov.ClientProfile(), target.Demand.Streaming > 0)
 			if caps.Basic != nil || caps.Streaming != nil || caps.ToolUse != nil {
-				if err := s.store.UpsertCapability(providerID, target.Result.Model, "responses", caps.Basic, caps.Streaming, caps.ToolUse); err != nil {
+				if err := s.withCurrentProvider(prov, func() error {
+					return s.store.UpsertCapability(providerID, target.Result.Model, "responses", caps.Basic, caps.Streaming, caps.ToolUse)
+				}); err != nil {
 					log.Printf("[capability] %s/%s responses update error: %v", prov.Name, target.Result.Model, err)
 				}
 			}
@@ -266,7 +298,9 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 		if target.NeedChat {
 			caps := checker.ProbeCapabilities(ctx, s.engine.Client, prov.BaseURL, prov.APIKey, target.Result.Model, "chat", prov.ClientProfile())
 			if caps.Streaming != nil || caps.ToolUse != nil {
-				if err := s.store.UpsertCapability(providerID, target.Result.Model, "chat", nil, caps.Streaming, caps.ToolUse); err != nil {
+				if err := s.withCurrentProvider(prov, func() error {
+					return s.store.UpsertCapability(providerID, target.Result.Model, "chat", nil, caps.Streaming, caps.ToolUse)
+				}); err != nil {
 					log.Printf("[capability] %s/%s chat update error: %v", prov.Name, target.Result.Model, err)
 				}
 			}
@@ -274,13 +308,69 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 	}
 }
 
-func (s *Server) rebuildProxyTable(memProviders []provider.Provider) {
+func (s *Server) beginProvider(parent context.Context, p provider.Provider) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(provider.WithOutboundProxy(parent, p.UseOutboundProxy))
+	s.mu.Lock()
+	i := s.providerIndex(p.Name)
+	if i < 0 || s.providers[i].Disabled || s.providers[i].EvidenceKey() != p.EvidenceKey() {
+		s.mu.Unlock()
+		cancel()
+		return ctx, cancel
+	}
+	s.activeProviders[p.Name] = providerCheck{p.EvidenceKey(), cancel}
+	s.mu.Unlock()
+	return ctx, func() { s.mu.Lock(); delete(s.activeProviders, p.Name); s.mu.Unlock(); cancel() }
+}
+
+// Mutations and probes use the same lock, so disabling a station interrupts its
+// in-flight checks and blocks all subsequent writes from the old configuration.
+func (s *Server) publishProvidersLocked(next []provider.Provider) {
+	s.providers = next
+	for name, check := range s.activeProviders {
+		i := s.providerIndex(name)
+		if i < 0 || s.providers[i].Disabled || s.providers[i].EvidenceKey() != check.key {
+			check.cancel()
+		}
+	}
+}
+
+func (s *Server) withCurrentProvider(p provider.Provider, write func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.providerIndex(p.Name)
+	if idx < 0 || s.providers[idx].Disabled || s.providers[idx].EvidenceKey() != p.EvidenceKey() {
+		return fmt.Errorf("provider configuration changed")
+	}
+	return write()
+}
+
+func (s *Server) checkEngine() *checker.Engine {
+	engine := *s.engine
+	engine.ProviderContext = s.beginProvider
+	demand, err := s.store.ModelDemand()
+	if err != nil {
+		log.Printf("[check] load recent model demand: %v", err)
+		demand = make(map[string]provider.ModelDemand)
+	}
+	for _, m := range s.cfg.WatchModels {
+		d := demand[m]
+		d.Watched = true
+		demand[m] = d
+	}
+	engine.Demand = demand
+	return &engine
+}
+
+func (s *Server) LoadRoutingTable() { s.rebuildProxyTable() }
+
+func (s *Server) rebuildProxyTable() {
 	if s.proxy == nil {
 		return
 	}
 
-	s.proxyRebuildMu.Lock()
-	defer s.proxyRebuildMu.Unlock()
+	// Keep configuration, evidence and publication in the same generation as CRUD.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	// Disabled/route-paused exclusion now lives inside RebuildTable (router),
 	// so every caller — including main.go's startup rebuild — gets it for free.
@@ -298,14 +388,14 @@ func (s *Server) rebuildProxyTable(memProviders []provider.Provider) {
 	if err != nil {
 		log.Printf("[proxy] rebuild: capabilities load failed (proceeding without): %v", err)
 	}
-	s.proxy.RebuildTable(results, dbProviders, memProviders, s.buildFingerprintMap(), caps)
+	s.proxy.RebuildTable(results, dbProviders, s.providers, s.buildFingerprintMap(), caps)
 }
 
 func checkRunModeLabel(mode checker.CheckMode) string {
 	if mode == checker.ModeFull {
 		return "full"
 	}
-	return "basic"
+	return "quick"
 }
 
 func authoritativeProviderState(mode checker.CheckMode, pr *checker.ProviderResult) (replaceCurrent bool, updateProvider bool) {
@@ -331,7 +421,7 @@ func authoritativeProviderState(mode checker.CheckMode, pr *checker.ProviderResu
 
 // persistProviderResult writes one provider's check outcome to the store with the
 // correct snapshot policy, returning the run summary and whether the current
-// snapshot was authoritatively replaced (used for change detection). checkedAt is
+// snapshot was authoritatively replaced. checkedAt is
 // the run-level timestamp stamped on every row, so all of this provider's models
 // share one coherent checked_at instead of per-row now().
 //
@@ -342,7 +432,7 @@ func authoritativeProviderState(mode checker.CheckMode, pr *checker.ProviderResu
 func (s *Server) persistProviderResult(runID string, pid int64, pr *checker.ProviderResult, mode checker.CheckMode, checkedAt time.Time) (providerRunSummary, bool, error) {
 	summary := summarizeProviderResults(pr.Results, pr.Error)
 	replaceCurrent, updateProvider := authoritativeProviderState(mode, pr)
-	clearCurrent := mode == checker.ModeFull && pr.Error != "" && !store.IsTransientError(pr.Error)
+	clearCurrent := mode == checker.ModeFull && pr.ClearSnapshot
 	isComplete := replaceCurrent && pr.Error == "" && len(pr.Results) == pr.ModelsPlanned
 
 	// An incomplete run is discarded on purpose, but it used to leave no trace at
@@ -378,9 +468,82 @@ func toStoreCheckResults(results []checker.TestResult) []store.CheckResultInput 
 	return out
 }
 
+// Manual requests must claim the slot before replying. Scheduled/onboarding
+// work waits for the current job instead of losing an entire check interval.
+func (s *Server) claimJob(ctx context.Context, wait bool) bool {
+	for ctx.Err() == nil {
+		s.mu.Lock()
+		if !s.isChecking {
+			s.isChecking = true
+			s.jobDone = make(chan struct{})
+			s.mu.Unlock()
+			return true
+		}
+		done := s.jobDone
+		s.mu.Unlock()
+		if !wait {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-done:
+		}
+	}
+	return false
+}
+
+func (s *Server) jobContext(parent context.Context, id string) context.Context {
+	ctx, cancel := context.WithCancel(parent)
+	s.mu.Lock()
+	s.runID = id
+	s.cancelRun = cancel
+	s.mu.Unlock()
+	return ctx
+}
+func (s *Server) releaseJob() {
+	s.mu.Lock()
+	if s.cancelRun != nil {
+		s.cancelRun()
+		s.cancelRun = nil
+		s.runID = ""
+		s.lastCheck = time.Now()
+	}
+	s.isChecking = false
+	close(s.jobDone)
+	s.mu.Unlock()
+}
+func (s *Server) handleCancelCheck(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.runID != r.PathValue("id") || s.cancelRun == nil {
+		http.Error(w, "任务已结束", 409)
+		return
+	}
+	s.cancelRun()
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (s *Server) createRun(mode, trigger string) (string, error) {
+	id := fmt.Sprint(time.Now().UnixNano())
+	return id, s.store.InsertCheckRun(id, mode, trigger)
+}
+
 // RunCheckAndStore runs a check, persists results per-provider as they complete.
 func (s *Server) RunCheckAndStore(ctx context.Context, provs []provider.Provider, triggerType string, mode checker.CheckMode) {
-	// Filter out disabled providers
+	if !s.claimJob(ctx, true) {
+		return
+	}
+	defer s.releaseJob()
+	runID, err := s.createRun(checkRunModeLabel(mode), triggerType)
+	if err != nil {
+		log.Printf("create check: %v", err)
+		return
+	}
+	s.runCheck(s.jobContext(ctx, runID), provs, mode, runID)
+}
+
+func (s *Server) runCheck(ctx context.Context, provs []provider.Provider, mode checker.CheckMode, runID string) {
 	var active []provider.Provider
 	for _, p := range provs {
 		if !p.Disabled {
@@ -388,28 +551,6 @@ func (s *Server) RunCheckAndStore(ctx context.Context, provs []provider.Provider
 		}
 	}
 	provs = active
-
-	s.mu.Lock()
-	if s.isChecking {
-		s.mu.Unlock()
-		log.Printf("[check] %s check skipped: another check is already running", triggerType)
-		return
-	}
-	s.isChecking = true
-	s.mu.Unlock()
-
-	defer func() {
-		s.mu.Lock()
-		s.isChecking = false
-		s.lastCheck = time.Now()
-		s.mu.Unlock()
-	}()
-
-	runID := fmt.Sprintf("%d", time.Now().UnixNano())
-	if err := s.store.InsertCheckRun(runID, checkRunModeLabel(mode), triggerType); err != nil {
-		log.Printf("insert check run %s: %v", runID, err)
-		return
-	}
 	runFinished := false
 	defer func() {
 		if runFinished {
@@ -428,7 +569,8 @@ func (s *Server) RunCheckAndStore(ctx context.Context, provs []provider.Provider
 	// Sync providers to DB
 	provIDs := make(map[string]int64)
 	for _, p := range provs {
-		id, err := s.store.UpsertProvider(p.Name, p.BaseURL, p.APIFormat, p.Platform)
+		var id int64
+		err := s.withCurrentProvider(p, func() error { var e error; id, e = s.store.BindProvider(p.Name, p); return e })
 		if err != nil {
 			log.Printf("upsert provider %s: %v", p.Name, err)
 			continue
@@ -443,22 +585,10 @@ func (s *Server) RunCheckAndStore(ctx context.Context, provs []provider.Provider
 		}
 	}
 
-	// Snapshot previous results for change detection
-	prevResults, _ := s.store.GetLatestResults()
-	prevByProvider := make(map[int64]map[string]checker.PreviousModel)
-	for _, cr := range prevResults {
-		if prevByProvider[cr.ProviderID] == nil {
-			prevByProvider[cr.ProviderID] = make(map[string]checker.PreviousModel)
-		}
-		prevByProvider[cr.ProviderID][cr.Model] = checker.PreviousModel{
-			Status:  cr.Status,
-			Correct: cr.Correct,
-		}
-	}
-
 	var (
-		totalMu                                            sync.Mutex
-		totalProviders, totalModels, totalOK, totalCorrect int
+		totalMu                                                     sync.Mutex
+		totalProviders, totalModels, totalOK, totalCorrect, partial int
+		singleSummary                                               string
 	)
 
 	logFn := func(msg string) {
@@ -470,7 +600,12 @@ func (s *Server) RunCheckAndStore(ctx context.Context, provs []provider.Provider
 	s.sseHub.Publish(SSEEvent{Type: "check_started", Data: fmt.Sprintf("%d 个站点", len(provs))})
 
 	// Each provider's results are written immediately when it finishes
-	s.engine.RunCheck(ctx, provs, mode, logFn, func(pr *checker.ProviderResult) {
+	engine := s.checkEngine()
+	configByName := make(map[string]provider.Provider, len(provs))
+	for _, p := range provs {
+		configByName[p.Name] = p
+	}
+	engine.RunCheck(ctx, provs, mode, logFn, func(providerCtx context.Context, pr *checker.ProviderResult) {
 		pid, ok := provIDs[pr.Provider]
 		if !ok {
 			return
@@ -479,7 +614,14 @@ func (s *Server) RunCheckAndStore(ctx context.Context, provs []provider.Provider
 		// Each provider's results share one run-level timestamp captured when the
 		// provider finishes, so its models get a coherent checked_at.
 		checkedAt := time.Now()
-		runSummary, replaceCurrent, err := s.persistProviderResult(runID, pid, pr, mode, checkedAt)
+		var runSummary providerRunSummary
+		var replaceCurrent bool
+		prov := configByName[pr.Provider]
+		err := s.withCurrentProvider(prov, func() error {
+			var err error
+			runSummary, replaceCurrent, err = s.persistProviderResult(runID, pid, pr, mode, checkedAt)
+			return err
+		})
 		if err != nil {
 			log.Printf("[store] %s: apply provider check failed: %v", pr.Provider, err)
 			return
@@ -490,20 +632,13 @@ func (s *Server) RunCheckAndStore(ctx context.Context, provs []provider.Provider
 		totalModels += runSummary.Models
 		totalOK += runSummary.OK
 		totalCorrect += runSummary.Correct
-		totalMu.Unlock()
-
-		// Change detection
-		if replaceCurrent {
-			if prev := prevByProvider[pid]; prev != nil {
-				for _, de := range checker.Diff(pr.Provider, pr.Results, prev) {
-					s.store.InsertEvent(de.Type, de.Provider, de.Model, de.OldValue, de.NewValue, de.Message)
-					s.sseHub.Publish(SSEEvent{Type: "event_created", Data: de.Message})
-					if s.notifier != nil {
-						s.notifier.HandleEvent(de.Type, de.Provider, de.Model, de.OldValue, de.NewValue, de.Message)
-					}
-				}
-			}
+		if len(pr.Results) != pr.ModelsPlanned || (pr.Error != "" && len(pr.Results) > 0) {
+			partial++
 		}
+		if len(provs) == 1 {
+			singleSummary = singleCheckSummaryText(pr.Provider, pr, runSummary, replaceCurrent)
+		}
+		totalMu.Unlock()
 
 		// Routing table is rebuilt once at the end of the check (after
 		// FinishCheckRun), not per finished provider. Rebuilding per provider
@@ -517,34 +652,35 @@ func (s *Server) RunCheckAndStore(ctx context.Context, provs []provider.Provider
 		s.sseHub.Publish(SSEEvent{Type: "provider_done", Data: pr.Provider})
 
 		// Platform detection + balance + capability (lightweight, per provider)
-		prov := s.findProvider(pr.Provider)
-		if prov == nil {
-			return
-		}
-		s.refreshProviderMetadataAndCapabilities(ctx, *prov, pid, pr.Results)
+		s.refreshProviderMetadataAndCapabilities(providerCtx, prov, pid, pr.Results, engine.Demand)
 	})
 
 	totalMu.Lock()
 	summary := fmt.Sprintf("%d providers, %d models, %d ok, %d correct",
 		totalProviders, totalModels, totalOK, totalCorrect)
 	totalMu.Unlock()
-	if err := s.store.FinishCheckRun(runID, totalProviders, totalModels, totalOK, totalCorrect, summary); err != nil {
-		log.Printf("finish check run %s: %v", runID, err)
+	status := "completed"
+	if totalProviders != len(provs) || partial > 0 {
+		status = "partial"
+	}
+	if ctx.Err() != nil {
+		status = "cancelled"
+	}
+	if len(provs) == 1 && singleSummary != "" && mode == checker.ModeFull {
+		summary = singleSummary
+	}
+	if err := s.store.EndCheckRun(runID, status, totalProviders, totalModels, totalOK, totalCorrect, summary); err != nil {
+		log.Printf("finish check: %v", err)
 		return
 	}
 	runFinished = true
-	s.sseHub.Publish(SSEEvent{Type: "check_completed", Data: summary})
-
-	// Rebuild proxy routing table with fresh check data
-	if s.proxy != nil {
-		s.rebuildProxyTable(s.ProvidersSnapshot())
-		log.Printf("[proxy] routing table rebuilt: %d models", len(s.proxy.Table().Models()))
-	}
+	s.rebuildProxyTable()
+	s.sseHub.Publish(SSEEvent{Type: "check_completed", Data: status + " · " + summary})
 }
 
 // buildFingerprintMap builds a lookup map from (providerName, model) → FingerprintScore.
 func (s *Server) buildFingerprintMap() map[[2]string]proxy.FingerprintScore {
-	fps, err := s.store.GetLatestFingerprints()
+	fps, err := s.store.RoutingFingerprints()
 	if err != nil || len(fps) == 0 {
 		return nil
 	}
@@ -565,144 +701,34 @@ func (s *Server) handleTriggerCheck(w http.ResponseWriter, r *http.Request) {
 		mode = checker.ModeQuick
 	}
 
-	s.mu.Lock()
-	checking := s.isChecking
-	s.mu.Unlock()
-	if checking {
-		http.Error(w, `{"error":"check already running"}`, http.StatusConflict)
-		return
-	}
-
-	go s.RunCheckAndStore(context.Background(), s.ProvidersSnapshot(), "manual", mode)
-
-	w.WriteHeader(http.StatusAccepted)
-	label := "全量"
-	if mode == checker.ModeQuick {
-		label = "快速"
-	}
-	w.Write([]byte(fmt.Sprintf(`{"status":"started","mode":"%s"}`, label)))
+	s.launchManualCheck(w, r, s.ProvidersSnapshot(), mode)
 }
 
 func (s *Server) handleTriggerSingleCheck(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-
-	var target *provider.Provider
-	s.mu.Lock()
-	for i := range s.providers {
-		if strings.EqualFold(s.providers[i].Name, name) {
-			p := s.providers[i]
-			target = &p
-			break
-		}
-	}
-	s.mu.Unlock()
-	if target == nil {
-		http.Error(w, `{"error":"provider not found"}`, http.StatusNotFound)
+	p := s.findProvider(r.PathValue("name"))
+	if p == nil {
+		http.NotFound(w, r)
 		return
 	}
-
-	// Claim the check flag so a manual single-provider check can't run
-	// concurrently with a full/scheduled check — both write this provider's
-	// current_results and rebuild the routing table.
-	s.mu.Lock()
-	if s.isChecking {
-		s.mu.Unlock()
-		http.Error(w, `{"error":"check already running"}`, http.StatusConflict)
+	if p.Disabled {
+		http.Error(w, "站点已禁用", http.StatusConflict)
 		return
 	}
-	s.isChecking = true
-	s.mu.Unlock()
-
-	// The check must outlive the client. A station with a few dozen models takes
-	// minutes — one real relay needed 430s for 36 models — while the browser
-	// request dies long before that, since Cloudflare cuts an HTTP request at
-	// 100s. Binding the engine to r.Context() turned every slow station's manual
-	// check into a partial run, which is then correctly refused as
-	// non-authoritative, so the click silently accomplished nothing. WithoutCancel
-	// keeps request-scoped values but drops the client's deadline; the timeout
-	// bounds it so a wedged upstream can't pin the check flag.
-	checkCtx, cancelCheck := context.WithTimeout(context.WithoutCancel(r.Context()), manualCheckTimeout)
-
-	// Answer immediately and report progress over SSE, the same contract the
-	// full-check button already uses. Holding the request open for the whole run
-	// could never work through a 100s edge timeout, and it was the reason the
-	// result message never reached the browser even when the check did finish.
-	go func() {
-		defer cancelCheck()
-		defer func() {
-			s.mu.Lock()
-			s.isChecking = false
-			s.lastCheck = time.Now()
-			s.mu.Unlock()
-		}()
-		s.runSingleProviderCheck(checkCtx, *target)
-	}()
-
-	w.WriteHeader(http.StatusAccepted)
-	fmt.Fprintf(w, `<span style="color:var(--accent)">%s: 检查已开始，进度见下方面板</span>`, html.EscapeString(name))
+	s.launchManualCheck(w, r, []provider.Provider{*p}, checker.ModeFull)
 }
 
-// runSingleProviderCheck performs a manual single-station check and publishes
-// its progress on the SSE hub so the dashboard's task panel and auto-reload
-// behave exactly as they do for a full check.
-func (s *Server) runSingleProviderCheck(ctx context.Context, target provider.Provider) {
-	s.sseHub.Publish(SSEEvent{Type: "check_started", Data: target.Name})
-
-	logFn := func(msg string) {
-		log.Printf("[manual] [%s] %s", time.Now().Format("15:04:05"), msg)
-		s.sseHub.Publish(SSEEvent{Type: "check_progress", Data: msg})
-	}
-	fail := func(format string, args ...any) {
-		msg := fmt.Sprintf(format, args...)
-		log.Printf("[manual] %s: %s", target.Name, msg)
-		s.sseHub.Publish(SSEEvent{Type: "check_completed", Data: target.Name + ": " + msg})
-	}
-
-	pid, err := s.store.UpsertProvider(target.Name, target.BaseURL, target.APIFormat, target.Platform)
-	if err != nil {
-		fail("upsert provider: %v", err)
+func (s *Server) launchManualCheck(w http.ResponseWriter, r *http.Request, provs []provider.Provider, mode checker.CheckMode) {
+	id := s.startManualJob(w, checkRunModeLabel(mode), func(ctx context.Context, id string) { s.runCheck(ctx, provs, mode, id) })
+	if id == "" {
 		return
 	}
-	pr := s.engine.TestProvider(ctx, target, checker.ModeFull, logFn)
-
-	runID := fmt.Sprintf("manual-%d", time.Now().UnixNano())
-	if err := s.store.InsertCheckRun(runID, "full", "manual"); err != nil {
-		fail("insert check run: %v", err)
+	w.Header().Set("Location", "/checks/"+id)
+	w.WriteHeader(http.StatusAccepted)
+	if r.PathValue("name") != "" {
+		fmt.Fprintf(w, `<a href="/checks/%s">查看本次检测</a>`, html.EscapeString(id))
 		return
 	}
-
-	runFinished := false
-	defer func() {
-		if runFinished {
-			return
-		}
-		if err := s.store.AbortCheckRun(runID, "manual check aborted"); err != nil {
-			log.Printf("abort manual check %s: %v", runID, err)
-		}
-	}()
-
-	runSummary, adopted, err := s.persistProviderResult(runID, pid, pr, checker.ModeFull, time.Now())
-	if err != nil {
-		fail("apply provider check: %v", err)
-		return
-	}
-	if err := s.store.FinishCheckRun(runID, 1, runSummary.Models, runSummary.OK, runSummary.Correct,
-		fmt.Sprintf("%s: %d models, %d correct", target.Name, runSummary.Models, runSummary.Correct)); err != nil {
-		fail("finish check run: %v", err)
-		return
-	}
-	runFinished = true
-
-	s.refreshProviderMetadataAndCapabilities(ctx, target, pid, pr.Results)
-	if s.proxy != nil {
-		s.rebuildProxyTable(s.ProvidersSnapshot())
-		log.Printf("[proxy] routing table rebuilt after manual check: %d models", len(s.proxy.Table().Models()))
-	}
-
-	s.sseHub.Publish(SSEEvent{
-		Type: "check_completed",
-		Data: singleCheckSummaryText(target.Name, pr, runSummary, adopted),
-	})
+	fmt.Fprintf(w, `{"status":"started","run_id":%q}`, id)
 }
 
 // singleCheckSummaryText describes the outcome of a manual single-station check
@@ -724,43 +750,40 @@ func singleCheckSummaryText(name string, pr *checker.ProviderResult, summary pro
 	}
 }
 
-func (s *Server) handleTriggerFingerprint(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	checking := s.isChecking
-	s.mu.Unlock()
-	if checking {
-		http.Error(w, `{"error":"check already running"}`, http.StatusConflict)
-		return
+func (s *Server) startManualJob(w http.ResponseWriter, mode string, run func(context.Context, string)) string {
+	if !s.claimJob(s.workCtx, false) {
+		http.Error(w, "已有检测任务", http.StatusConflict)
+		return ""
 	}
-
-	go s.RunFingerprintAndStore(context.Background(), s.ProvidersSnapshot())
-
-	w.WriteHeader(http.StatusAccepted)
-	w.Write([]byte(`{"status":"fingerprint started"}`))
+	id, err := s.createRun(mode, "manual")
+	if err != nil {
+		s.releaseJob()
+		http.Error(w, "任务创建失败", 500)
+		return ""
+	}
+	ctx := s.jobContext(s.workCtx, id)
+	s.jobs.Go(func() { defer s.releaseJob(); run(ctx, id) })
+	return id
 }
 
-// RunFingerprintAndStore runs fingerprint checks on all providers and stores results.
-func (s *Server) RunFingerprintAndStore(ctx context.Context, provs []provider.Provider) {
-	s.mu.Lock()
-	if s.isChecking {
-		s.mu.Unlock()
-		log.Printf("[fingerprint] run skipped: another check is already running")
+func (s *Server) handleTriggerFingerprint(w http.ResponseWriter, r *http.Request) {
+	provs := s.ProvidersSnapshot()
+	id := s.startManualJob(w, "fingerprint", func(ctx context.Context, id string) { s.runFingerprint(ctx, provs, id) })
+	if id == "" {
 		return
 	}
-	s.isChecking = true
-	s.mu.Unlock()
+	w.Header().Set("Location", "/checks/"+id)
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "started", "run_id": id})
+}
 
-	defer func() {
-		s.mu.Lock()
-		s.isChecking = false
-		s.mu.Unlock()
-		s.sseHub.Publish(SSEEvent{Type: "check_completed", Data: "fingerprint done"})
-	}()
-
+func (s *Server) runFingerprint(ctx context.Context, provs []provider.Provider, runID string) {
+	stations, models := 0, 0
+	status := "completed"
 	// Sync providers to DB
 	provIDs := make(map[string]int64)
 	for _, p := range provs {
-		id, err := s.store.UpsertProvider(p.Name, p.BaseURL, p.APIFormat, p.Platform)
+		var id int64
+		err := s.withCurrentProvider(p, func() error { var e error; id, e = s.store.BindProvider(p.Name, p); return e })
 		if err != nil {
 			log.Printf("upsert provider %s: %v", p.Name, err)
 			continue
@@ -788,7 +811,9 @@ func (s *Server) RunFingerprintAndStore(ctx context.Context, provs []provider.Pr
 			continue
 		}
 		s.sseHub.Publish(SSEEvent{Type: "check_progress", Data: fmt.Sprintf("[%d/%d] %s 指纹检测中...", i+1, len(provs), p.Name)})
-		results := s.engine.RunFingerprintAll(ctx, s.engine.Client, p, logFn)
+		pctx, release := s.beginProvider(ctx, p)
+		results := s.engine.RunFingerprintAll(pctx, p, logFn)
+		release()
 		pid, ok := provIDs[p.Name]
 		if !ok {
 			log.Printf("[fingerprint] %s: no DB id (upsert failed earlier?), skipping store of %d results", p.Name, len(results))
@@ -801,21 +826,31 @@ func (s *Server) RunFingerprintAndStore(ctx context.Context, provs []provider.Pr
 			l2 := fr.Scores["L2"]
 			l3 := fr.Scores["L3"]
 			l4 := fr.Scores["L4"]
-			if err := s.store.InsertFingerprintResult(pid, fr.Model, fr.Vendor,
-				fr.TotalScore, l1[0], l2[0], l3[0], l4[0],
-				fr.ExpectedTier, fr.ExpectedMin, fr.Verdict,
-				fr.SelfID.Verdict, fr.SelfID.Detail, string(answersJSON)); err != nil {
+			if err := s.withCurrentProvider(p, func() error {
+				return s.store.InsertFingerprintResult(pid, fr.Model, fr.Vendor,
+					fr.TotalScore, l1[0], l2[0], l3[0], l4[0],
+					fr.ExpectedTier, fr.ExpectedMin, fr.Verdict,
+					fr.SelfID.Verdict, fr.SelfID.Detail, string(answersJSON))
+			}); err != nil {
 				log.Printf("[fingerprint] store %s/%s failed: %v", p.Name, fr.Model, err)
 				continue
 			}
 			stored++
 		}
+		stations++
+		models += stored
+		if stored == 0 || stored != len(results) {
+			status = "partial"
+		}
 		s.sseHub.Publish(SSEEvent{Type: "provider_done", Data: fmt.Sprintf("%s 指纹完成 (%d/%d 模型已存)", p.Name, stored, len(results))})
 	}
 
-	// Rebuild proxy routing table with updated fingerprint scores
-	if s.proxy != nil {
-		s.rebuildProxyTable(s.ProvidersSnapshot())
-		log.Printf("[proxy] routing table rebuilt with fingerprint data: %d models", len(s.proxy.Table().Models()))
+	if ctx.Err() != nil {
+		status = "cancelled"
 	}
+	if err := s.store.EndCheckRun(runID, status, stations, models, 0, 0, fmt.Sprintf("%d 个能力样本", models)); err != nil {
+		log.Printf("[fingerprint] finish: %v", err)
+	}
+	s.rebuildProxyTable()
+	s.sseHub.Publish(SSEEvent{Type: "check_completed", Data: "能力回归 · " + status})
 }

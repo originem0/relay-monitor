@@ -4,7 +4,7 @@
 
 <h2 style="margin-bottom:16px">添加站点</h2>
 
-<form id="add-form" class="provider-form" hx-post="/api/v1/providers" hx-target="#add-result" hx-swap="innerHTML">
+<form method="post" action="/api/v1/providers" id="add-form" class="provider-form" hx-post="/api/v1/providers" hx-target="#add-result" hx-swap="innerHTML">
     <div class="form-group">
         <label>站名</label>
         <input type="text" name="name" required placeholder="My Provider">
@@ -15,17 +15,17 @@
     </div>
     <div class="form-group">
         <label>API Key</label>
-        <input type="text" name="api_key" required placeholder="sk-xxx">
+        <input type="password" autocomplete="new-password" name="api_key" required placeholder="sk-xxx">
     </div>
     <div class="form-group">
         <label>面板令牌 <span class="text-dim">(可选, 用于余额查询)</span></label>
-        <input type="text" name="access_token" placeholder="new-api 面板登录后获取的 access_token">
+        <input type="password" autocomplete="new-password" name="access_token" placeholder="new-api 面板登录后获取的 access_token">
     </div>
 
     <details style="margin-bottom:16px">
         <summary class="text-dim" style="cursor:pointer;font-size:0.85rem">高级选项</summary>
         <div class="form-group" style="margin-top:8px">
-            <label>API 格式 <span class="text-dim">(绝大部分站点选 Chat，无需修改)</span></label>
+            <label>普通模式的 API 格式 <span class="text-dim">(绝大部分站点选 Chat，无需修改)</span></label>
             <div style="display:flex;gap:16px">
                 <label><input type="radio" name="api_format" value="chat" checked> Chat Completions <span class="text-dim">(Claude/GPT/国产模型通用)</span></label>
                 <label><input type="radio" name="api_format" value="responses"> Responses API <span class="text-dim">(仅纯 OpenAI 转发站)</span></label>
@@ -35,9 +35,9 @@
             <label>客户端模式 <span class="text-dim">(仅站点明确限制 CC/CX 时修改)</span></label>
             <select name="client_mode">
                 <option value="generic" selected>普通 OpenAI 兼容</option>
-                <option value="codex">Codex CLI</option>
-                <option value="claude_code">Claude Code</option>
-                <option value="auto">CC/CX 自动（按模型切换协议）</option>
+                <option value="codex">Codex CLI（Responses）</option>
+                <option value="claude_code">Claude Code（Anthropic Messages）</option>
+                <option value="auto">自动（按模型选择协议）</option>
             </select>
         </div>
         <details style="margin-bottom:8px">

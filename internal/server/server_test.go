@@ -29,6 +29,66 @@ func TestNewParsesClientModeTemplates(t *testing.T) {
 	}
 }
 
+func TestDashboardWithoutChangeFeed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "monitor.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE events (provider TEXT, message TEXT, read BOOLEAN DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+		INSERT INTO events(provider,message) VALUES('relay','legacy-feed-entry')`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "relay", BaseURL: "https://example.test/v1", APIKey: "test", AccessToken: "test", QuotaPerUSD: 100}
+	id, err := st.BindProvider(p.Name, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quota := 500.0
+	if err := st.ObserveBalance(id, &quota, ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.AdminPassword = "test-admin"
+	srv, err := New(cfg, st, nil, []provider.Provider{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.handler()
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.SetBasicAuth("admin", cfg.AdminPassword)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, path := range []string{"/", "/models"} {
+		rec := request("GET", path)
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK || !strings.Contains(body, "最近检测") {
+			t.Fatalf("failed to render %s: %d", path, rec.Code)
+		}
+		for _, marker := range []string{"最近变更", "未读变更", "全部已读", "legacy-feed-entry", "/api/v1/events/read"} {
+			if strings.Contains(body, marker) {
+				t.Errorf("%s contains %q", path, marker)
+			}
+		}
+		if path == "/" && !strings.Contains(body, `class="stat-value low-balance">$5.00`) {
+			t.Error("missing low balance on the provider card")
+		}
+	}
+	if rec := request("POST", "/api/v1/events/read"); rec.Code != http.StatusNotFound {
+		t.Fatalf("retired route returned %d", rec.Code)
+	}
+}
+
 func TestHandleProviderUsesStoredSnapshotWithoutCallingUpstream(t *testing.T) {
 	var upstreamHits int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -126,7 +186,7 @@ func TestModelsPageLoadsDetailsAndCredentialsOnDemand(t *testing.T) {
 	configReq.SetPathValue("name", "relay-a")
 	configRec := httptest.NewRecorder()
 	srv.handleGetProviderConfig(configRec, configReq)
-	if configRec.Code != http.StatusOK || !strings.Contains(configRec.Body.String(), secret) {
+	if configRec.Code != http.StatusOK || strings.Contains(configRec.Body.String(), secret) || !strings.Contains(configRec.Body.String(), "https://relay.example/v1") {
 		t.Fatalf("unexpected config response %d: %s", configRec.Code, configRec.Body.String())
 	}
 	if configRec.Header().Get("Cache-Control") != "no-store" {
@@ -152,7 +212,7 @@ func TestSelectCapabilityProbeTargetsPrioritizesResponsesHotModels(t *testing.T)
 		{Model: "gpt-5.4", Correct: true, LatencyMs: 1500},
 	}
 
-	targets := selectCapabilityProbeTargets(prov, results, nil, 3)
+	targets := selectCapabilityProbeTargets(prov, results, nil, nil, 3)
 	if len(targets) != 3 {
 		t.Fatalf("expected 3 targets, got %d", len(targets))
 	}
@@ -193,7 +253,7 @@ func TestSelectCapabilityProbeTargetsSkipsFreshCapabilities(t *testing.T) {
 		},
 	}
 
-	targets := selectCapabilityProbeTargets(prov, results, existing, 1)
+	targets := selectCapabilityProbeTargets(prov, results, existing, nil, 1)
 	if len(targets) != 1 {
 		t.Fatalf("expected 1 target, got %d", len(targets))
 	}
@@ -210,7 +270,7 @@ func TestSelectCapabilityProbeTargetsResolvesCLIAutoPerModel(t *testing.T) {
 	targets := selectCapabilityProbeTargets(prov, []checker.TestResult{
 		{Model: "gpt-5.6-sol", Correct: true},
 		{Model: "sonnet5", Correct: true},
-	}, nil, 0)
+	}, nil, nil, 0)
 	if len(targets) != 2 {
 		t.Fatalf("targets = %#v", targets)
 	}

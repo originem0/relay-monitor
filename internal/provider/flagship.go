@@ -46,10 +46,6 @@ func flagshipBonus(modelID string) int {
 	return 0
 }
 
-func flagshipScore(modelID string) int {
-	return flagshipPenalty(modelID) + flagshipBonus(modelID)
-}
-
 func numericSignature(modelID string) []int {
 	var nums []int
 	var cur strings.Builder
@@ -261,6 +257,11 @@ var tierPatterns = []tierPattern{
 // Returns ("?", 5) if no pattern matches.
 func ClassifyTier(modelID string) (tier string, minScore int) {
 	low := strings.ToLower(modelID)
+	// GPT-5 minor releases share the same baseline until measurements justify
+	// a different tier. A new minor should not lose to its predecessor by default.
+	if _, suffix, ok := strings.Cut(low, "gpt-5."); ok && len(suffix) > 0 && suffix[0] >= '1' && suffix[0] <= '9' {
+		return "S", 9
+	}
 	for _, tp := range tierPatterns {
 		if strings.Contains(low, tp.pattern) {
 			return tp.tier, tp.minScore

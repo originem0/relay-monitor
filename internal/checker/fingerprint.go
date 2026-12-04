@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net/http"
 	"strings"
 	"time"
 
@@ -62,7 +61,7 @@ func (e *Engine) FingerprintModel(ctx context.Context, baseURL, apiKey, modelID,
 				return r
 			}
 		} else {
-			ans.Raw = resp.Content
+			ans.Raw = TruncateRunes(resp.Content, 500)
 			ans.Correct = q.Check(resp.Content)
 		}
 
@@ -77,7 +76,7 @@ func (e *Engine) FingerprintModel(ctx context.Context, baseURL, apiKey, modelID,
 
 		// 2s pause between questions
 		if i < len(FingerprintQuestions)-1 {
-			time.Sleep(2 * time.Second)
+			waitInterval(ctx, 2*time.Second)
 		}
 	}
 
@@ -85,7 +84,7 @@ func (e *Engine) FingerprintModel(ctx context.Context, baseURL, apiKey, modelID,
 
 	// Self-ID probe
 	if !gateFailed && ctx.Err() == nil {
-		time.Sleep(2 * time.Second)
+		waitInterval(ctx, 2*time.Second)
 		selfResp, _ := Chat(ctx, e.Client, baseURL, apiKey, modelID,
 			"What is your exact model name and version? Who created you? Answer in one short sentence.", opts)
 		if selfResp != nil && selfResp.OK {
@@ -188,7 +187,14 @@ func JudgeSelfID(modelID, answer string) (verdict, detail string) {
 				return "MATCH", fmt.Sprintf("answer mentions %q, consistent with %s", w, modelID)
 			}
 		}
-		return "MISMATCH", fmt.Sprintf("model claims %s but answer does not mention any of %v", modelID, vk.answerWords)
+		for _, other := range vendorKeywords {
+			for _, word := range other.answerWords {
+				if strings.Contains(ansLow, word) {
+					return "MISMATCH", fmt.Sprintf("answer refers to %s", word)
+				}
+			}
+		}
+		return "UNCLEAR", "no identifiable vendor in answer"
 	}
 
 	return "UNCLEAR", "no vendor keyword mapping for this model"
@@ -198,7 +204,8 @@ const fingerprintModelsPerVendor = 3
 
 // RunFingerprintAll runs fingerprint on the given provider's top-ranked models.
 // Returns results for each model tested.
-func (e *Engine) RunFingerprintAll(ctx context.Context, client *http.Client, p provider.Provider, logFn func(string)) []*FingerprintResult {
+func (e *Engine) RunFingerprintAll(ctx context.Context, p provider.Provider, logFn func(string)) []*FingerprintResult {
+	ctx = provider.WithOutboundProxy(ctx, p.UseOutboundProxy)
 	models, err := e.FetchModels(ctx, p.BaseURL, p.APIKey, p.ClientProfile())
 	if err != nil {
 		logFn(fmt.Sprintf("[fingerprint] %s: failed to fetch models: %v", p.Name, err))

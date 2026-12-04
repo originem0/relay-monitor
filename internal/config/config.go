@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -41,19 +43,23 @@ type ProxyConfig struct {
 
 // AppConfig holds all application settings.
 type AppConfig struct {
-	Listen           string   `toml:"listen"`
-	CheckInterval    Duration `toml:"check_interval"`
-	RetentionDays    int      `toml:"retention_days"`
-	MaxConcurrency   int      `toml:"max_concurrency"`
-	RequestInterval  Duration `toml:"request_interval"`
-	SSLVerify        bool     `toml:"ssl_verify"`
-	DataDir          string   `toml:"data_dir"`
-	BalanceThreshold float64  `toml:"balance_threshold"`
-	ProvidersFile    string   `toml:"providers_file"`
-	ExternalURL      string   `toml:"external_url"`
+	Listen           string            `toml:"listen"`
+	AdminPassword    string            `toml:"admin_password"`
+	CheckInterval    Duration          `toml:"check_interval"`
+	RetentionDays    int               `toml:"retention_days"`
+	MaxConcurrency   int               `toml:"max_concurrency"`
+	RequestInterval  Duration          `toml:"request_interval"`
+	SSLVerify        bool              `toml:"ssl_verify"`
+	TLSCAFiles       map[string]string `toml:"tls_ca_files"`
+	DataDir          string            `toml:"data_dir"`
+	BalanceThreshold float64           `toml:"balance_threshold"`
+	ProvidersFile    string            `toml:"providers_file"`
+	ExternalURL      string            `toml:"external_url"`
+	OutboundProxyURL string            `toml:"outbound_proxy_url"`
 	// MaxModelsPerProvider caps models tested per station per run; 0 disables
 	// the cap. Guards against one relay with a huge catalog dominating (and
 	// getting hammered by) every check.
+	WatchModels          []string    `toml:"watch_models"`
 	MaxModelsPerProvider int         `toml:"max_models_per_provider"`
 	Proxy                ProxyConfig `toml:"proxy"`
 }
@@ -61,7 +67,7 @@ type AppConfig struct {
 // DefaultConfig returns an AppConfig with sensible defaults.
 func DefaultConfig() *AppConfig {
 	return &AppConfig{
-		Listen:           ":8080",
+		Listen:           "127.0.0.1:8080",
 		CheckInterval:    Duration{8 * time.Hour},
 		RetentionDays:    7,
 		MaxConcurrency:   16,
@@ -97,8 +103,19 @@ func LoadConfig(path string) (*AppConfig, error) {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
 
-	if err := toml.Unmarshal(data, cfg); err != nil {
+	meta, err := toml.Decode(string(data), cfg)
+	if err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if keys := meta.Undecoded(); len(keys) > 0 {
+		return nil, fmt.Errorf("unknown setting %s", keys[0])
+	}
+	if !cfg.SSLVerify {
+		return nil, fmt.Errorf("ssl_verify must be true; configure private CA certificates by upstream host in tls_ca_files")
+	}
+	if cfg.CheckInterval.Duration <= 0 || cfg.Proxy.RequestTimeout.Duration <= 0 ||
+		cfg.Proxy.StreamFirstByteTimeout.Duration <= 0 || cfg.Proxy.StreamIdleTimeout.Duration <= 0 || cfg.Proxy.MaxRetries < 0 {
+		return nil, fmt.Errorf("check_interval and proxy timeouts must be positive, max_retries must be nonnegative")
 	}
 
 	// Clamp values that would break the runtime if mis-set. A zero
@@ -143,9 +160,16 @@ func LoadProviders(path string) ([]provider.Provider, error) {
 	// Deduplicate by hostname
 	seen := make(map[string]int) // hostname -> index in result
 	var providers []provider.Provider
+	names := make(map[string]bool)
 	for _, p := range raw {
-		host := extractHost(p.BaseURL)
+		if !ValidBaseURL(p.BaseURL) || !provider.ValidName(p.Name) || p.APIKey == "" || !provider.ValidClientMode(p.ClientMode) {
+			return nil, fmt.Errorf("invalid configuration for provider %q", p.Name)
+		}
+		host := strings.ToLower(extractHost(p.BaseURL))
 		if idx, exists := seen[host]; exists {
+			if providers[idx].Name != p.Name || providers[idx].EvidenceKey() != p.EvidenceKey() || (providers[idx].AccessToken != "" && p.AccessToken != "" && providers[idx].AccessToken != p.AccessToken) {
+				return nil, fmt.Errorf("conflicting provider accounts on host %q", host)
+			}
 			// Merge: keep existing, absorb missing fields from duplicate.
 			if p.AccessToken != "" && providers[idx].AccessToken == "" {
 				providers[idx].AccessToken = p.AccessToken
@@ -173,6 +197,11 @@ func LoadProviders(path string) ([]provider.Provider, error) {
 			}
 			continue
 		}
+		name := strings.ToLower(p.Name)
+		if names[name] {
+			return nil, fmt.Errorf("duplicate provider name %q", p.Name)
+		}
+		names[name] = true
 		seen[host] = len(providers)
 		providers = append(providers, p)
 	}
@@ -194,7 +223,13 @@ func extractHost(baseURL string) string {
 // same host are treated as one station (same account/key/balance) even when
 // their base paths differ (e.g. /v1 vs /v2) — see LoadProviders dedup.
 func SameHost(a, b string) bool {
-	return extractHost(a) == extractHost(b)
+	return strings.EqualFold(extractHost(a), extractHost(b))
+}
+
+func ValidBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" &&
+		u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
 }
 
 // SaveProviders writes providers to a JSON file with readable formatting.
@@ -203,5 +238,22 @@ func SaveProviders(path string, providers []provider.Provider) error {
 	if err != nil {
 		return fmt.Errorf("marshal providers: %w", err)
 	}
-	return os.WriteFile(path, append(data, '\n'), 0644)
+	// Rename publishes either the previous complete list or the new one. The
+	// temporary file contains credentials from its very first write.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".providers-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(append(data, '\n')); err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
 }

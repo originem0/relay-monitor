@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/subtle"
@@ -11,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -29,6 +29,7 @@ type Proxy struct {
 	table    *RoutingTable
 	breakers *Breakers
 	stats    *Stats
+	owners   responseOwners
 	traces   *TraceCollector
 	warming  atomic.Bool // true while initial check is running
 }
@@ -51,7 +52,7 @@ const (
 // traceStore may be nil to disable trace persistence.
 func New(cfg *config.ProxyConfig, client *http.Client, traceStore *store.Store) *Proxy {
 	p := &Proxy{
-		client:   client,
+		client: client, owners: responseOwners{store: traceStore},
 		table:    NewRoutingTable(),
 		breakers: NewBreakers(),
 		stats:    NewStats(),
@@ -65,20 +66,17 @@ func New(cfg *config.ProxyConfig, client *http.Client, traceStore *store.Store) 
 	return p
 }
 
-func (p *Proxy) Config() *config.ProxyConfig          { return p.cfg.Load() }
-func (p *Proxy) Table() *RoutingTable                 { return p.table }
-func (p *Proxy) Breakers() *Breakers                  { return p.breakers }
-func (p *Proxy) Stats() *Stats                        { return p.stats }
-func (p *Proxy) Traces() *TraceCollector              { return p.traces }
-func (p *Proxy) SetWarming(v bool)                    { p.warming.Store(v) }
-func (p *Proxy) UpdateConfig(cfg *config.ProxyConfig) { p.cfg.Store(normalizeProxyConfig(cfg)) }
+func (p *Proxy) Warming() bool               { return p.warming.Load() }
+func (p *Proxy) Config() *config.ProxyConfig { return p.cfg.Load() }
+func (p *Proxy) Table() *RoutingTable        { return p.table }
+func (p *Proxy) Breakers() *Breakers         { return p.breakers }
+func (p *Proxy) Stats() *Stats               { return p.stats }
+func (p *Proxy) Traces() *TraceCollector     { return p.traces }
 
 // RebuildTable rebuilds the routing table from fresh check data.
 func (p *Proxy) RebuildTable(results []store.CheckResultRow, dbProviders []store.ProviderRow, memProviders []provider.Provider, fingerprints map[[2]string]FingerprintScore, capabilities map[int64]map[string]store.CapabilityRow) {
 	p.table.Rebuild(results, dbProviders, memProviders, fingerprints, capabilities)
-	if p.table.Ready() {
-		p.warming.Store(false)
-	}
+	p.warming.Store(false)
 }
 
 // authMiddleware checks the Bearer token against the configured proxy API key.
@@ -86,7 +84,7 @@ func (p *Proxy) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cfg := p.cfg.Load()
 		if cfg.APIKey == "" {
-			next(w, r)
+			writeError(w, 503, "proxy_key_unavailable", "Proxy key is unavailable")
 			return
 		}
 
@@ -166,10 +164,14 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 	cfg := p.cfg.Load()
 
 	// Read and buffer the request body once so retries can replay it verbatim.
-	body, err := readRequestBody(r, cfg.MaxRequestBodyBytes)
+	limit, scope, key := cfg.MaxRequestBodyBytes, "request body", "max_request_body_bytes"
+	if apiFormat == "responses" && cfg.MaxResponsesBodyBytes < limit && (r.ContentLength < 0 || r.ContentLength <= limit) {
+		limit, scope, key = cfg.MaxResponsesBodyBytes, "/v1/responses request body", "max_responses_body_bytes"
+	}
+	body, err := readRequestBody(r, limit)
 	if err != nil {
 		if tooLarge, ok := err.(requestTooLargeError); ok {
-			writeRequestTooLarge(w, tooLarge.limit, "request body", "max_request_body_bytes")
+			writeRequestTooLarge(w, tooLarge.limit, scope, key)
 			return
 		}
 		writeError(w, 400, "invalid_request", "Failed to read request body")
@@ -178,16 +180,14 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 
 	// Parse model and stream flag
 	var req proxyRequestMeta
-	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" {
+	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" || len(req.Model) > 512 {
 		writeError(w, 400, "invalid_request", "Request must include a 'model' field")
-		return
-	}
-	if apiFormat == "responses" && cfg.MaxResponsesBodyBytes > 0 && int64(len(body)) > cfg.MaxResponsesBodyBytes {
-		writeRequestTooLarge(w, cfg.MaxResponsesBodyBytes, "/v1/responses request body", "max_responses_body_bytes")
 		return
 	}
 
 	tools := hasTools(req.Tools)
+	required := tools && requiresToolCall(req.ToolChoice)
+	hosted, workload := req.toolProfile(apiFormat, required)
 	trace := Trace{
 		ID:           newTraceID(),
 		ReceivedAt:   time.Now(),
@@ -195,8 +195,10 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 		Endpoint:     apiFormat,
 		Stream:       req.Stream,
 		HasTools:     tools,
-		ToolRequired: tools && requiresToolCall(req.ToolChoice),
+		ToolRequired: required,
+		Workload:     workload,
 	}
+	w.Header().Set("X-Request-Id", trace.ID)
 	defer func() {
 		trace.LatencyMs = time.Since(trace.ReceivedAt).Milliseconds()
 		p.traces.Emit(trace)
@@ -204,6 +206,33 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 
 	// Get routing candidates with explanation data for tracing
 	candidates, candidateEntries, filtered, forcedProbe := p.table.SelectWithExplanation(req.Model, apiFormat, req.requirements(), p.stats, p.breakers)
+	if apiFormat == "responses" && req.PreviousResponseID != "" {
+		owner, found, err := p.owners.lookup(req.PreviousResponseID)
+		trace.FinalStatus = "failed"
+		if err != nil {
+			writeError(w, 503, "response_owner_unavailable", "Unable to retrieve the previous response owner")
+			return
+		}
+		if !found {
+			writeError(w, 409, "response_owner_unknown", "Previous response owner is unknown or expired; send the conversation history")
+			return
+		}
+		var owned []ScoredProvider
+		for _, candidate := range candidates {
+			if candidate.ProviderID == owner.ProviderID && candidate.EvidenceKey == owner.EvidenceKey {
+				owned = append(owned, candidate)
+			} else {
+				filtered = append(filtered, FilteredEntry{ProviderID: candidate.ProviderID, ProviderName: candidate.ProviderName, ReasonCode: "different_response_owner"})
+			}
+		}
+		candidates = owned
+		if len(candidates) == 0 {
+			trace.Filtered = filtered
+			writeError(w, 503, "response_owner_unavailable", "The original provider is unavailable for this continuation")
+			return
+		}
+		candidateEntries = slices.DeleteFunc(candidateEntries, func(c CandidateEntry) bool { return c.ProviderID != owner.ProviderID })
+	}
 	trace.Candidates = candidateEntries
 	trace.Filtered = filtered
 
@@ -223,12 +252,14 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 		return
 	}
 
-	maxAttempts := cfg.MaxRetries + 1
-	if maxAttempts > len(candidates) {
-		maxAttempts = len(candidates)
+	maxAttempts := len(candidates)
+	if cfg.MaxRetries < maxAttempts {
+		maxAttempts = cfg.MaxRetries + 1
 	}
 
 	attempt := 0
+	all429, all413 := true, true
+	retryAfter := ""
 	// Map provider → capability match rank so each attempt records why it ranked
 	// where it did (rank is computed per-request in SelectWithExplanation and is
 	// not carried on the flat candidate list).
@@ -238,29 +269,24 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 	}
 
 	for _, candidate := range candidates {
+		if r.Context().Err() != nil {
+			trace.FinalStatus = "cancelled"
+			return
+		}
 		if attempt >= maxAttempts {
 			break
 		}
 
-		halfOpenProbe := false
-		if forcedProbe {
-			// Every provider is circuit-broken; `candidate` is the best one, surfaced
-			// as a single recovery probe. Limit to one in-flight probe — concurrent
-			// requests that lose the race fail fast rather than stampeding a dead site.
-			if !p.breakers.AcquireForceProbe(candidate.ProviderID, req.Model) {
+		key := routeKey{candidate.ProviderID, req.Model, apiFormat}
+		permit, allowed := p.breakers.Admit(key, forcedProbe)
+		if !allowed {
+			if forcedProbe {
 				trace.FinalStatus = "failed"
 				w.Header().Set("Retry-After", "5")
-				writeError(w, 503, "providers_circuit_broken",
-					fmt.Sprintf("All providers for '%s' are circuit-broken; a recovery probe is already in progress, retry shortly", req.Model))
+				writeError(w, 503, "providers_circuit_broken", "A recovery probe is unavailable")
 				return
 			}
-			halfOpenProbe = true // treat like a half-open probe: a failure re-opens the breaker
-		} else if p.breakers != nil && p.breakers.GetState(candidate.ProviderID, req.Model) == BreakerHalfOpen {
-			if !p.breakers.AcquireProbe(candidate.ProviderID, req.Model) {
-				log.Printf("[proxy] %s skipping %s: half-open probe already in progress", req.Model, candidate.ProviderName)
-				continue
-			}
-			halfOpenProbe = true
+			continue
 		}
 
 		tryIndex := attempt
@@ -284,8 +310,21 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 		}
 
 		upstreamURL := strings.TrimRight(candidate.BaseURL, "/") + pathSuffix
-		outcome := p.forwardOne(r.Context(), retryCfg, upstreamURL, candidate.APIKey, candidate.ClientProfile, body, req, apiFormat, w, r)
+		if apiFormat == "responses" && (req.Store == nil || *req.Store) {
+			req.remember = func(id string) {
+				if err := p.owners.remember(id, store.ResponseOwner{ProviderID: candidate.ProviderID, EvidenceKey: candidate.EvidenceKey}); err != nil {
+					log.Printf("[proxy] persist response owner: %v", err)
+				}
+			}
+		}
+		upstreamCtx := provider.WithOutboundProxy(r.Context(), candidate.UseOutboundProxy)
+		outcome := p.forwardOne(upstreamCtx, retryCfg, upstreamURL, candidate.APIKey, candidate.ClientProfile, body, req, apiFormat, w, r)
 		elapsed := time.Since(start).Milliseconds()
+		all429 = all429 && outcome.httpStatus == 429
+		all413 = all413 && outcome.httpStatus == 413
+		if outcome.retryAfter != "" {
+			retryAfter = outcome.retryAfter
+		}
 
 		attemptEntry := Attempt{
 			Index:        tryIndex,
@@ -293,16 +332,32 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 			ProviderName: candidate.ProviderName,
 			Score:        candidate.Score,
 			MatchRank:    rankByProvider[candidate.ProviderID],
-			BreakerState: p.breakers.GetState(candidate.ProviderID, req.Model).String(),
+			BreakerState: permit.state.String(),
 			HTTPStatus:   outcome.httpStatus,
 			Failure:      outcome.failure,
 			LatencyMs:    elapsed,
 			WroteBody:    outcome.wrote,
 		}
 
+		if r.Context().Err() != nil || outcome.failure == FailureDownstream {
+			permit.release()
+			attemptEntry.Failure = FailureDownstream
+			trace.Attempts = append(trace.Attempts, attemptEntry)
+			trace.FinalStatus = "cancelled"
+			return
+		}
+		if outcome.failure == FailureClientError || outcome.failure == FailureIncomplete {
+			permit.release()
+			trace.Attempts = append(trace.Attempts, attemptEntry)
+			trace.FinalStatus = "failed"
+			if outcome.failure == FailureIncomplete {
+				trace.FinalStatus = "partial"
+			}
+			return
+		}
 		if outcome.result == forwardOK {
-			p.breakers.RecordSuccess(candidate.ProviderID, req.Model)
-			p.stats.Record(candidate.ProviderID, req.Model, elapsed, false)
+			permit.success()
+			p.stats.Record(key, elapsed, false)
 			trace.Attempts = append(trace.Attempts, attemptEntry)
 			trace.FinalStatus = "ok"
 			return
@@ -311,28 +366,12 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 		trace.Attempts = append(trace.Attempts, attemptEntry)
 
 		// Record stats error for all failure types
-		p.stats.Record(candidate.ProviderID, req.Model, elapsed, true)
+		p.stats.Record(key, elapsed, outcome.failure != FailureBodyTooLarge)
 
-		// Only trigger circuit breaker for transient failures (5xx, 429, timeout)
-		if halfOpenProbe {
-			switch {
-			case outcome.result == forwardRetry:
-				p.breakers.RecordFailure(candidate.ProviderID, req.Model)
-			case outcome.result == forwardRetryMild && !outcome.wrote:
-				p.breakers.RecordFailure(candidate.ProviderID, req.Model)
-			case outcome.result == forwardDone:
-				p.breakers.RecordFailure(candidate.ProviderID, req.Model)
-			default:
-				p.breakers.ReleaseProbe(candidate.ProviderID, req.Model)
-			}
-		} else if outcome.result == forwardRetry || persistentFailure(outcome.failure) {
-			// forwardRetry (5xx/429/timeout) trips the breaker as before. Persistent
-			// failures (404 model gone, 401 revoked key, 403 exhausted quota) now trip
-			// it too: they don't heal between requests, and without breaker memory the
-			// provider re-earns primary traffic every time the stats window resets,
-			// burning one retry attempt per user request until the next 8h check.
-			// The cooldown + half-open probe re-admit it if the condition clears.
-			p.breakers.RecordFailure(candidate.ProviderID, req.Model)
+		if outcome.failure == FailureBodyTooLarge {
+			permit.release()
+		} else if outcome.result == forwardRetry || persistentFailure(outcome.failure) || permit.probe {
+			permit.failure()
 		}
 
 		if outcome.wrote {
@@ -341,6 +380,11 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 			return
 		}
 
+		if hosted && (outcome.httpStatus == 0 || outcome.httpStatus == 200 || outcome.httpStatus >= 500) {
+			trace.FinalStatus = "failed"
+			writeError(w, 502, "execution_uncertain", "Upstream execution of hosted tools could not be confirmed")
+			return
+		}
 		log.Printf("[proxy] %s failed on %s (attempt %d/%d), trying next",
 			req.Model, candidate.ProviderName, tryIndex+1, maxAttempts)
 	}
@@ -354,14 +398,34 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 			fmt.Sprintf("All providers for '%s' are circuit-broken; recovery probe failed, retry shortly", req.Model))
 		return
 	}
+	if attempt > 0 && all429 {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		writeError(w, 429, "rate_limit", "All candidates are rate limited")
+		return
+	}
+	if attempt > 0 && all413 {
+		writeError(w, 413, "request_too_large", "Request is too large for all candidates")
+		return
+	}
+	if attempt == 0 {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, 503, "providers_circuit_broken", "No candidate available for a probe")
+		return
+	}
 	writeError(w, 502, "all_providers_failed", "All providers failed for this request")
 }
 
 type proxyRequestMeta struct {
-	Model      string          `json:"model"`
-	Stream     bool            `json:"stream"`
-	Tools      json.RawMessage `json:"tools"`
-	ToolChoice json.RawMessage `json:"tool_choice"`
+	Input              inputTurns `json:"input"`
+	Model              string     `json:"model"`
+	PreviousResponseID string     `json:"previous_response_id"`
+	Store              *bool      `json:"store"`
+	remember           func(string)
+	Stream             bool            `json:"stream"`
+	Tools              json.RawMessage `json:"tools"`
+	ToolChoice         json.RawMessage `json:"tool_choice"`
 }
 
 func (r proxyRequestMeta) requirements() RequestRequirements {
@@ -412,6 +476,7 @@ const (
 // HTTP status and failure class so the caller can populate a trace Attempt
 // without re-deriving them — the status is known here and nowhere else.
 type forwardOutcome struct {
+	retryAfter string
 	result     forwardResult
 	wrote      bool         // true once bytes were written to the client (can't retry)
 	httpStatus int          // upstream HTTP status; 0 if no response was received
@@ -452,6 +517,9 @@ func (p *Proxy) forwardOne(ctx context.Context, cfg *config.ProxyConfig, url, ap
 	// Use the same provider identity as the checker. Otherwise a CLI-restricted
 	// relay can pass health checks and still reject every routed request.
 	profile.ApplyHeaders(upstream, reqMeta.Model)
+	if id := origReq.Header.Get("Idempotency-Key"); id != "" {
+		upstream.Header.Set("Idempotency-Key", id)
+	}
 	if accept := origReq.Header.Get("Accept"); accept != "" {
 		upstream.Header.Set("Accept", accept)
 	}
@@ -477,238 +545,177 @@ func (p *Proxy) forwardOne(ctx context.Context, cfg *config.ProxyConfig, url, ap
 	switch {
 	case resp.StatusCode >= 500, resp.StatusCode == 429,
 		resp.StatusCode == 401, resp.StatusCode == 403,
-		resp.StatusCode == 404, resp.StatusCode == 413:
-		io.Copy(io.Discard, resp.Body)
+		resp.StatusCode == 404 && reqMeta.PreviousResponseID == "", resp.StatusCode == 413:
 		resp.Body.Close()
 		result, fc := classifyUpstreamFailure(resp.StatusCode)
 		log.Printf("[proxy] upstream %d from %s, will retry next provider", resp.StatusCode, url)
-		return forwardOutcome{result: result, httpStatus: resp.StatusCode, failure: fc}
+		return forwardOutcome{result: result, httpStatus: resp.StatusCode, failure: fc, retryAfter: resp.Header.Get("Retry-After")}
 	}
 
-	// Other 4xx: a genuine client error (bad request body etc). Forward verbatim
-	// and do not retry — a different provider will not help.
 	if resp.StatusCode >= 400 {
-		copyResponse(w, resp)
-		resp.Body.Close()
-		_, fc := classifyUpstreamFailure(resp.StatusCode)
-		return forwardOutcome{result: forwardRetryMild, wrote: true, httpStatus: resp.StatusCode, failure: fc}
-	}
-
-	if !reqMeta.Stream || resp.StatusCode != 200 {
-		if resp.StatusCode == 200 && apiFormat == "responses" {
-			respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponsesRespBytes+1))
-			resp.Body.Close()
-			if err != nil {
-				log.Printf("[proxy] failed reading upstream responses body from %s: %v", url, err)
-				return forwardOutcome{result: forwardRetry, httpStatus: 200, failure: FailureUpstream5xx}
-			}
-			if int64(len(respBody)) > maxResponsesRespBytes {
-				log.Printf("[proxy] upstream /responses body from %s exceeds %d bytes, treating as failure", url, maxResponsesRespBytes)
-				return forwardOutcome{result: forwardRetry, httpStatus: 200, failure: FailureProtocolError}
-			}
-			if err := validateResponsesPayload(respBody, requiresToolCall(reqMeta.ToolChoice)); err != nil {
-				log.Printf("[proxy] malformed /responses payload from %s: %v", url, err)
-				return forwardOutcome{result: forwardRetry, httpStatus: 200, failure: FailureProtocolError}
-			}
-			writeResponseBytes(w, resp, respBody)
-			return forwardOutcome{result: forwardOK, wrote: true, httpStatus: 200}
+		// A stream request has no body deadline after headers. Client-error
+		// payloads nevertheless need a finite read and memory budget.
+		errTimer := time.AfterFunc(cfg.RequestTimeout.Duration, cancel)
+		defer errTimer.Stop()
+		defer resp.Body.Close()
+		payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return forwardOutcome{result: forwardRetry, httpStatus: resp.StatusCode, failure: FailureStreamBroken}
 		}
-
-		copyResponse(w, resp)
-		resp.Body.Close()
-		return forwardOutcome{result: forwardOK, wrote: true, httpStatus: resp.StatusCode}
+		writeResponseBytes(w, resp, payload)
+		return forwardOutcome{result: forwardDone, wrote: true, httpStatus: resp.StatusCode, failure: FailureClientError}
 	}
-
-	// Streaming (status 200): pipe SSE chunks (takes ownership of resp.Body)
-	if apiFormat == "responses" {
-		result, wrote, fc := p.pipeResponsesStream(w, resp, cfg, requiresToolCall(reqMeta.ToolChoice))
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return forwardOutcome{result: forwardRetry, httpStatus: resp.StatusCode, failure: FailureProtocolError}
+	}
+	if reqMeta.Stream {
+		required := requiresToolCall(reqMeta.ToolChoice)
+		result, wrote, fc := p.pipeEvents(w, resp, cfg, apiFormat, required, reqMeta.remember)
 		return forwardOutcome{result: result, wrote: wrote, httpStatus: 200, failure: fc}
 	}
-	result, fc := p.pipeStream(w, resp, cfg)
-	return forwardOutcome{result: result, wrote: true, httpStatus: 200, failure: fc}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxResponsesRespBytes+1))
+	if err != nil || int64(len(payload)) > maxResponsesRespBytes {
+		return forwardOutcome{result: forwardRetry, httpStatus: 200, failure: FailureProtocolError}
+	}
+	if apiFormat == "responses" {
+		err = validateResponsesPayload(payload, requiresToolCall(reqMeta.ToolChoice))
+	} else {
+		var result struct{ Choices []struct{ Message *struct{} } }
+		if err = json.Unmarshal(payload, &result); err == nil && (len(result.Choices) == 0 || result.Choices[0].Message == nil) {
+			err = errors.New("missing chat completion message")
+		}
+	}
+	if err != nil {
+		return forwardOutcome{result: forwardRetry, httpStatus: 200, failure: FailureProtocolError}
+	}
+	if reqMeta.remember != nil {
+		var result struct{ ID string }
+		if json.Unmarshal(payload, &result) == nil {
+			reqMeta.remember(result.ID)
+		}
+	}
+	err = writeResponseBytes(w, resp, payload)
+	if err != nil {
+		return forwardOutcome{result: forwardDone, wrote: true, httpStatus: 200, failure: FailureDownstream}
+	}
+	return forwardOutcome{result: forwardOK, wrote: true, httpStatus: 200}
 }
 
-func (p *Proxy) pipeResponsesStream(w http.ResponseWriter, resp *http.Response, cfg *config.ProxyConfig, requireToolCall bool) (forwardResult, bool, FailureClass) {
+func (p *Proxy) pipeResponsesStream(w http.ResponseWriter, resp *http.Response, cfg *config.ProxyConfig, required bool) (forwardResult, bool, FailureClass) {
+	return p.pipeEvents(w, resp, cfg, "responses", required, nil)
+}
+
+// Only this goroutine writes downstream. The watchdog interrupts blocked
+// upstream reads; per-write deadlines separately bound downstream backpressure.
+func (p *Proxy) pipeEvents(w http.ResponseWriter, resp *http.Response, cfg *config.ProxyConfig, format string, required bool, remember func(string)) (forwardResult, bool, FailureClass) {
 	defer resp.Body.Close()
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		copyResponse(w, resp)
-		return forwardOK, true, FailureNone
+	if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		return forwardRetry, false, FailureProtocolError
 	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
-	// Idle detection: the reader goroutine stamps lastActivity and this goroutine
-	// polls it. Calling Timer.Reset from the reader while this goroutine receives
-	// on the timer channel is the documented Timer race and yields spurious
-	// timeouts; a monotonic timestamp poll has no such window.
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
-
+	timeout := cfg.StreamIdleTimeout.Duration
+	var activity atomic.Int64
+	activity.Store(time.Now().UnixNano())
 	var timedOut atomic.Bool
-	type pipeResult struct {
-		result  forwardResult
-		wrote   bool
-		failure FailureClass
-	}
-	done := make(chan pipeResult, 1)
-
+	stop := make(chan struct{})
+	defer close(stop)
 	go func() {
-		started := false
-		sawFunctionCall := false
-		var blockLines []string
-		var dataLines []string
-		blockBytes := 0
-
-		writeHeaders := func() {
-			if started {
+		ticker := time.NewTicker(idlePollInterval(timeout))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
 				return
-			}
-			for k, vv := range resp.Header {
-				for _, v := range vv {
-					w.Header().Add(k, v)
+			case <-ticker.C:
+				if time.Since(time.Unix(0, activity.Load())) > timeout {
+					timedOut.Store(true)
+					resp.Body.Close()
+					return
 				}
 			}
+		}
+	}()
+	state := responsefmt.StreamState{Format: format, RequireTool: required}
+	started := false
+	controller := http.NewResponseController(w)
+	defer controller.SetWriteDeadline(time.Time{})
+	var downstreamErr error
+	writeBlock := func(block string) error {
+		controller.SetWriteDeadline(time.Now().Add(timeout))
+		if !started {
+			copyHeaders(w, resp)
+			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			started = true
 		}
-
-		emitProtocolError := func(message string) {
-			writeHeaders()
-			fmt.Fprintf(w, "data: {\"error\":{\"message\":%q}}\n\n", message)
-			fmt.Fprintf(w, "data: [DONE]\n\n")
-			flusher.Flush()
+		if _, err := io.WriteString(w, block+"\n"); err != nil {
+			return err
 		}
-
-		// flushBlock returns (result, wrote, stop, failure).
-		flushBlock := func() (forwardResult, bool, bool, FailureClass) {
-			if len(blockLines) == 0 {
-				return forwardOK, started, false, FailureNone
-			}
-
-			hasDone := false
-			for _, payload := range dataLines {
-				if payload == "[DONE]" {
-					hasDone = true
-					continue
-				}
-				facts, err := responsefmt.ValidateStreamEvent([]byte(payload))
-				if err != nil {
-					if !started {
-						return forwardRetry, false, true, FailureProtocolError
-					}
-					emitProtocolError("malformed upstream responses stream")
-					return forwardDone, true, true, FailureProtocolError
-				}
-				if facts.HasFunctionCall {
-					sawFunctionCall = true
-				}
-			}
-
-			if hasDone && requireToolCall && !sawFunctionCall {
-				if !started {
-					return forwardRetry, false, true, FailureToolMissing
-				}
-				emitProtocolError("required tool call missing from streamed response")
-				return forwardDone, true, true, FailureToolMissing
-			}
-
-			writeHeaders()
-			for _, line := range blockLines {
-				if _, err := fmt.Fprintf(w, "%s\n", line); err != nil {
-					return forwardDone, true, true, FailureStreamBroken
-				}
-			}
-			if _, err := fmt.Fprint(w, "\n"); err != nil {
-				return forwardDone, true, true, FailureStreamBroken
-			}
-			flusher.Flush()
-			if hasDone {
-				return forwardOK, true, true, FailureNone
-			}
-			return forwardOK, true, false, FailureNone
-		}
-
-		for scanner.Scan() {
-			line := scanner.Text()
-			lastActivity.Store(time.Now().UnixNano())
-			if line == "" {
-				result, wrote, stop, fc := flushBlock()
-				blockLines = nil
-				dataLines = nil
-				blockBytes = 0
-				if stop {
-					done <- pipeResult{result: result, wrote: wrote, failure: fc}
-					return
-				}
-				continue
-			}
-
-			// Cap per-block accumulation: an upstream that never sends an event
-			// boundary (blank line) would otherwise grow blockLines without limit —
-			// the streaming twin of the maxResponsesRespBytes OOM guard.
-			blockBytes += len(line)
-			if blockBytes > maxStreamBlockBytes {
-				if !started {
-					done <- pipeResult{result: forwardRetry, wrote: false, failure: FailureProtocolError}
-					return
-				}
-				emitProtocolError("upstream SSE event exceeds size limit")
-				done <- pipeResult{result: forwardDone, wrote: true, failure: FailureProtocolError}
-				return
-			}
-
-			blockLines = append(blockLines, line)
-			if strings.HasPrefix(line, "data:") {
-				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-			}
-		}
-
-		if len(blockLines) > 0 {
-			result, wrote, stop, fc := flushBlock()
-			if stop {
-				done <- pipeResult{result: result, wrote: wrote, failure: fc}
-				return
-			}
-		}
-
-		if timedOut.Load() {
-			if !started {
-				done <- pipeResult{result: forwardRetry, wrote: false, failure: FailureStreamIdle}
-				return
-			}
-			emitProtocolError("upstream timeout")
-			done <- pipeResult{result: forwardDone, wrote: true, failure: FailureStreamIdle}
-			return
-		}
-		if scanner.Err() != nil {
-			if !started {
-				done <- pipeResult{result: forwardRetry, wrote: false, failure: FailureStreamBroken}
-				return
-			}
-			done <- pipeResult{result: forwardDone, wrote: true, failure: FailureStreamBroken}
-			return
-		}
-		done <- pipeResult{result: forwardOK, wrote: started, failure: FailureNone}
-	}()
-
-	ticker := time.NewTicker(idlePollInterval(cfg.StreamIdleTimeout.Duration))
-	defer ticker.Stop()
-	for {
-		select {
-		case result := <-done:
-			return result.result, result.wrote, result.failure
-		case <-ticker.C:
-			if time.Since(time.Unix(0, lastActivity.Load())) > cfg.StreamIdleTimeout.Duration {
-				timedOut.Store(true)
-				resp.Body.Close()
-				result := <-done
-				return result.result, result.wrote, result.failure
-			}
-		}
+		return controller.Flush()
 	}
+	err := responsefmt.ReadEvents(&activityReader{Reader: resp.Body, activity: &activity}, func(block, data string) (bool, error) {
+		if data == "" && !started {
+			return false, nil
+		}
+		done, err := state.Observe(data)
+		if err == nil && remember != nil && state.ResponseID != "" {
+			remember(state.ResponseID)
+			remember = nil
+		}
+		if err != nil && !errors.Is(err, responsefmt.ErrIncomplete) {
+			return false, err
+		}
+		downstreamErr = writeBlock(block)
+		if downstreamErr != nil {
+			return false, downstreamErr
+		}
+		return done, err
+	})
+	if err == nil {
+		return forwardOK, started, FailureNone
+	}
+	if downstreamErr != nil {
+		return forwardDone, started, FailureDownstream
+	}
+	if errors.Is(err, responsefmt.ErrIncomplete) {
+		return forwardDone, started, FailureIncomplete
+	}
+	failure := FailureProtocolError
+	msg := "malformed upstream stream"
+	switch {
+	case timedOut.Load():
+		failure = FailureStreamIdle
+		msg = "upstream timeout"
+	case errors.Is(err, responsefmt.ErrToolMissing):
+		failure = FailureToolMissing
+		msg = responsefmt.ErrToolMissing.Error()
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		failure = FailureStreamBroken
+		msg = "upstream stream ended before completion"
+	}
+	if !started {
+		return forwardRetry, false, failure
+	}
+	if format == "responses" {
+		writeBlock(fmt.Sprintf("event: error\ndata: {\"type\":\"error\",\"code\":\"stream_error\",\"message\":%q}\n", msg))
+	} else {
+		writeBlock(fmt.Sprintf("data: {\"error\":{\"message\":%q}}\n", msg))
+	}
+	return forwardDone, true, failure
+}
+
+type activityReader struct {
+	io.Reader
+	activity *atomic.Int64
+}
+
+func (r *activityReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	if n > 0 {
+		r.activity.Store(time.Now().UnixNano())
+	}
+	return n, err
 }
 
 // idlePollInterval picks how often the idle monitor samples lastActivity:
@@ -724,102 +731,19 @@ func idlePollInterval(idleTimeout time.Duration) time.Duration {
 	return interval
 }
 
-func (p *Proxy) pipeStream(w http.ResponseWriter, resp *http.Response, cfg *config.ProxyConfig) (forwardResult, FailureClass) {
-	defer resp.Body.Close()
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		copyResponse(w, resp)
-		return forwardOK, FailureNone
-	}
-
-	// Copy response headers
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(200)
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
-	// Same lastActivity-poll idle detection as pipeResponsesStream — see the
-	// Timer race note there.
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
-
-	var timedOut atomic.Bool
-	done := make(chan forwardResult, 1)
-	go func() {
-		for scanner.Scan() {
-			line := scanner.Text()
-			if _, err := fmt.Fprintf(w, "%s\n", line); err != nil {
-				done <- forwardDone
-				return
-			}
-			if line == "" { // SSE event boundary
-				flusher.Flush()
-			}
-			lastActivity.Store(time.Now().UnixNano())
-			if strings.HasPrefix(line, "data: [DONE]") {
-				done <- forwardOK
-				return
-			}
-		}
-		// Scanner loop ended — either timeout-induced body close or natural EOF
-		if timedOut.Load() {
-			fmt.Fprintf(w, "data: {\"error\":{\"message\":\"upstream timeout\"}}\n\ndata: [DONE]\n\n")
-			flusher.Flush()
-			done <- forwardDone
-			return
-		}
-		if scanner.Err() != nil {
-			done <- forwardDone
-			return
-		}
-		done <- forwardOK
-	}()
-
-	ticker := time.NewTicker(idlePollInterval(cfg.StreamIdleTimeout.Duration))
-	defer ticker.Stop()
-	for {
-		select {
-		case result := <-done:
-			fc := FailureNone
-			if result != forwardOK {
-				fc = FailureStreamBroken
-			}
-			return result, fc
-		case <-ticker.C:
-			if time.Since(time.Unix(0, lastActivity.Load())) > cfg.StreamIdleTimeout.Duration {
-				// Upstream went silent mid-stream; signal timeout and close body to unblock scanner
-				timedOut.Store(true)
-				resp.Body.Close()
-				return <-done, FailureStreamIdle
-			}
+func copyHeaders(w http.ResponseWriter, resp *http.Response) {
+	for _, key := range []string{"Content-Type", "Retry-After", "OpenAI-Processing-Ms", "X-Ratelimit-Limit-Requests", "X-Ratelimit-Remaining-Requests", "X-Ratelimit-Reset-Requests"} {
+		for _, v := range resp.Header.Values(key) {
+			w.Header().Add(key, v)
 		}
 	}
 }
 
-func copyResponse(w http.ResponseWriter, resp *http.Response) {
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
+func writeResponseBytes(w http.ResponseWriter, resp *http.Response, body []byte) error {
+	copyHeaders(w, resp)
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
-}
-
-func writeResponseBytes(w http.ResponseWriter, resp *http.Response, body []byte) {
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	w.Write(body)
+	_, err := w.Write(body)
+	return err
 }
 
 func validateResponsesPayload(body []byte, requireToolCall bool) error {

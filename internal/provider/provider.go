@@ -2,6 +2,10 @@
 package provider
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 
 	"relay-monitor/internal/clientprofile"
@@ -21,12 +25,28 @@ type Provider struct {
 	AnthropicVersion    string  `json:"anthropic_version,omitempty"`
 	AnthropicBeta       string  `json:"anthropic_beta,omitempty"`
 	Platform            string  `json:"platform,omitempty"`
+	QuotaPerUSD         float64 `json:"quota_per_usd,omitempty"`
 	LastKnownQuota      float64 `json:"last_known_quota,omitempty"`
 	Pinned              bool    `json:"pinned,omitempty"`
 	Note                string  `json:"note,omitempty"`
 	Priority            float64 `json:"priority,omitempty"`     // routing multiplier: 0=default(1.0), 2.0=double score
 	Disabled            bool    `json:"disabled,omitempty"`     // skip checks AND routing when true (full stop)
 	RoutePaused         bool    `json:"route_paused,omitempty"` // skip routing only; keep probing so recovery stays monitored
+	UseOutboundProxy    bool    `json:"use_outbound_proxy,omitempty"`
+}
+
+type outboundProxyKey struct{}
+
+func WithOutboundProxy(ctx context.Context, enabled bool) context.Context {
+	if UsesOutboundProxy(ctx) == enabled {
+		return ctx
+	}
+	return context.WithValue(ctx, outboundProxyKey{}, enabled)
+}
+
+func UsesOutboundProxy(ctx context.Context) bool {
+	enabled, _ := ctx.Value(outboundProxyKey{}).(bool)
+	return enabled
 }
 
 const (
@@ -64,6 +84,80 @@ func (p Provider) ClientProfile() clientprofile.Config {
 	}
 }
 
+func (p Provider) QuotaUnit() float64 {
+	if p.QuotaPerUSD > 0 {
+		return p.QuotaPerUSD
+	}
+	return 500000
+}
+
+// EvidenceKey identifies the endpoint and account that produced a check.
+// Display settings, priority, pause and the panel token do not change model evidence.
+func (p Provider) EvidenceKey() string {
+	format := p.APIFormat
+	if format == "" {
+		format = "chat"
+	}
+	profile := p.ClientProfile().WithMode(NormalizeClientMode(p.ClientMode))
+	identity := []any{strings.TrimRight(p.BaseURL, "/"), p.APIKey, format, profile}
+	if p.UseOutboundProxy {
+		// The egress can change model availability. Keep direct sites' existing evidence keys.
+		identity = append(identity, "outbound proxy")
+	}
+	b, _ := json.Marshal(identity)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func ValidName(name string) bool {
+	return strings.TrimSpace(name) != "" && len(name) <= 100 && name != "add" && name != "." && name != ".." &&
+		!strings.ContainsAny(name, "/\\?#\r\n<>\"'`")
+}
+
+// Stored verdicts from earlier releases remain readable. The label describes
+// the observed sample, not the upstream model's provenance.
+func AssessmentLabel(verdict string) string {
+	switch verdict {
+	case "GENUINE":
+		return "达到能力基线"
+	case "PLAUSIBLE":
+		return "接近能力基线"
+	case "SUSPECTED DOWNGRADE", "SUSPECTED":
+		return "低于能力基线"
+	case "LIKELY FAKE":
+		return "显著低于基线"
+	case "IDENTITY MISMATCH", "MISMATCH":
+		return "厂商自述不符"
+	case "FAIL":
+		return "门槛题未通过"
+	case "NETWORK ERROR", "NETWORK ISSUES":
+		return "证据不足"
+	default:
+		return verdict
+	}
+}
+
+type ModelDemand struct {
+	Requests            int
+	Responses           int
+	Streaming           int
+	StreamTools         int
+	RequiredStreamTools int
+	Watched             bool
+}
+
+// ResponsesWorkload counts explicit user turns and declared functions. Counts
+// saturate at the largest synthetic fixture the checker sends.
+type ResponsesWorkload struct {
+	UserTurns     int `json:"user_turns"`
+	FunctionTools int `json:"function_tools"`
+}
+
+const (
+	MaxProbeUserTurns = 3
+	MaxProbeFunctions = 4
+)
+
 // vendorPattern maps a keyword (matched case-insensitively) to a vendor name.
 type vendorPattern struct {
 	keyword string
@@ -96,6 +190,11 @@ var vendorPatterns = []vendorPattern{
 // Returns "Other" if no pattern matches.
 func IdentifyVendor(modelID string) string {
 	low := strings.ToLower(modelID)
+	for _, family := range []string{"o1", "o3", "o4"} {
+		if low == family || strings.HasPrefix(low, family+"-") {
+			return "GPT"
+		}
+	}
 	for _, p := range vendorPatterns {
 		if strings.Contains(low, p.keyword) {
 			return p.vendor

@@ -111,7 +111,6 @@ func queryBalanceUserSelf(ctx context.Context, client *http.Client, root, access
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		io.ReadAll(resp.Body)
 		return nil, nil
 	}
 

@@ -3,23 +3,26 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"relay-monitor/internal/provider"
 	"strings"
 	"time"
 )
 
 // ProviderRow represents a provider record from the DB.
 type ProviderRow struct {
-	ID          int64
-	Name        string
-	BaseURL     string
-	APIFormat   string
-	Platform    string
-	Status      string
-	Health      float64
-	LastBalance *float64 // nil = not supported
-	LastError   string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID               int64
+	Name             string
+	BaseURL          string
+	APIFormat        string
+	Platform         string
+	Status           string
+	Health           float64
+	LastBalance      *float64 // nil = not supported
+	BalanceCheckedAt sql.NullTime
+	BalanceError     string
+	LastError        string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 // CheckResultRow represents a check result from the DB.
@@ -49,19 +52,6 @@ type CheckResultInput struct {
 	LatencyMs    int64
 	ErrorMsg     string
 	HasReasoning bool
-}
-
-// EventRow represents an event from the DB.
-type EventRow struct {
-	ID        int64
-	Type      string
-	Provider  string
-	Model     string
-	OldValue  string
-	NewValue  string
-	Message   string
-	Read      bool
-	CreatedAt time.Time
 }
 
 func (s *Store) UpsertProvider(name, baseURL, apiFormat, platform string) (int64, error) {
@@ -94,14 +84,57 @@ func (s *Store) UpsertProvider(name, baseURL, apiFormat, platform string) (int64
 	return id, nil
 }
 
-func (s *Store) UpdateProviderStatus(id int64, status string, health float64, lastError string) error {
-	_, err := s.db.Exec(`UPDATE providers SET status = ?, health = ?, last_error = ?, updated_at = datetime('now') WHERE id = ?`,
-		status, health, lastError, id)
-	return err
+// BindProvider keeps the DB projection tied to the active configuration. A
+// credential or endpoint change invalidates current evidence while retaining history.
+func (s *Store) BindProvider(oldName string, p provider.Provider) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	format := p.APIFormat
+	if format == "" {
+		format = "chat"
+	}
+	key := p.EvidenceKey()
+	var id int64
+	var previousURL, previousFormat, previousKey string
+	err = tx.QueryRow("SELECT id,base_url,api_format,evidence_key FROM providers WHERE name=?", oldName).Scan(&id, &previousURL, &previousFormat, &previousKey)
+	switch err {
+	case sql.ErrNoRows:
+		err = tx.QueryRow("INSERT INTO providers(name,base_url,api_format,platform,evidence_key) VALUES(?,?,?,COALESCE(NULLIF(?,''),'unknown'),?) RETURNING id", p.Name, p.BaseURL, format, p.Platform, key).Scan(&id)
+		if err != nil {
+			return 0, err
+		}
+	case nil:
+		changed := strings.TrimRight(previousURL, "/") != strings.TrimRight(p.BaseURL, "/") || previousFormat != format || (previousKey != "" && previousKey != key)
+		if changed {
+			for _, stmt := range []string{"DELETE FROM current_results WHERE provider_id=?", "DELETE FROM capabilities WHERE provider_id=?", "UPDATE providers SET status='unknown',health=0,last_error='',last_balance=NULL,balance_checked_at=NULL,balance_error='',platform='unknown' WHERE id=?"} {
+				if _, err = tx.Exec(stmt, id); err != nil {
+					return 0, err
+				}
+			}
+		} else if previousKey == "" {
+			if _, err = tx.Exec("UPDATE fingerprint_results SET evidence_key=? WHERE provider_id=? AND evidence_key=''", key, id); err != nil {
+				return 0, err
+			}
+		}
+		if s.legacyEvents && oldName != p.Name {
+			if _, err = tx.Exec("UPDATE events SET provider=? WHERE provider=?", p.Name, oldName); err != nil {
+				return 0, err
+			}
+		}
+		if _, err = tx.Exec("UPDATE providers SET name=?,base_url=?,api_format=?,evidence_key=? WHERE id=?", p.Name, p.BaseURL, format, key, id); err != nil {
+			return 0, err
+		}
+	default:
+		return 0, err
+	}
+	return id, tx.Commit()
 }
 
 func (s *Store) GetProviders() ([]ProviderRow, error) {
-	rows, err := s.db.Query(`SELECT id, name, base_url, api_format, platform, status, health, last_balance, COALESCE(last_error,''), created_at, updated_at FROM providers ORDER BY health DESC, name`)
+	rows, err := s.db.Query(`SELECT id, name, base_url, api_format, platform, status, health, last_balance, COALESCE(last_error,''),balance_checked_at,balance_error, created_at, updated_at FROM providers ORDER BY health DESC, name`)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +144,7 @@ func (s *Store) GetProviders() ([]ProviderRow, error) {
 	for rows.Next() {
 		var r ProviderRow
 		var balance sql.NullFloat64
-		err := rows.Scan(&r.ID, &r.Name, &r.BaseURL, &r.APIFormat, &r.Platform, &r.Status, &r.Health, &balance, &r.LastError, &r.CreatedAt, &r.UpdatedAt)
+		err := rows.Scan(&r.ID, &r.Name, &r.BaseURL, &r.APIFormat, &r.Platform, &r.Status, &r.Health, &balance, &r.LastError, &r.BalanceCheckedAt, &r.BalanceError, &r.CreatedAt, &r.UpdatedAt)
 		if err != nil {
 			return nil, err
 		}
@@ -126,8 +159,8 @@ func (s *Store) GetProviders() ([]ProviderRow, error) {
 func (s *Store) GetProviderByName(name string) (*ProviderRow, error) {
 	var r ProviderRow
 	var balance sql.NullFloat64
-	err := s.db.QueryRow(`SELECT id, name, base_url, api_format, platform, status, health, last_balance, COALESCE(last_error,''), created_at, updated_at FROM providers WHERE name = ?`, name).
-		Scan(&r.ID, &r.Name, &r.BaseURL, &r.APIFormat, &r.Platform, &r.Status, &r.Health, &balance, &r.LastError, &r.CreatedAt, &r.UpdatedAt)
+	err := s.db.QueryRow(`SELECT id, name, base_url, api_format, platform, status, health, last_balance, COALESCE(last_error,''),balance_checked_at,balance_error, created_at, updated_at FROM providers WHERE name = ?`, name).
+		Scan(&r.ID, &r.Name, &r.BaseURL, &r.APIFormat, &r.Platform, &r.Status, &r.Health, &balance, &r.LastError, &r.BalanceCheckedAt, &r.BalanceError, &r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -144,8 +177,11 @@ func (s *Store) InsertCheckRun(id, mode, triggerType string) error {
 }
 
 func (s *Store) FinishCheckRun(id string, providersCount, modelsCount, okCount, correctCount int, summary string) error {
-	_, err := s.db.Exec(`UPDATE check_runs SET status = 'completed', ended_at = datetime('now'), providers_count = ?, models_count = ?, ok_count = ?, correct_count = ?, summary = ? WHERE id = ?`,
-		providersCount, modelsCount, okCount, correctCount, summary, id)
+	return s.EndCheckRun(id, "completed", providersCount, modelsCount, okCount, correctCount, summary)
+}
+
+func (s *Store) EndCheckRun(id, status string, providersCount, modelsCount, okCount, correctCount int, summary string) error {
+	_, err := s.db.Exec(`UPDATE check_runs SET status=?,ended_at=datetime('now'), providers_count=?, models_count=?, ok_count=?, correct_count=?,summary=? WHERE id=?`, status, providersCount, modelsCount, okCount, correctCount, summary, id)
 	return err
 }
 
@@ -228,51 +264,17 @@ func (s *Store) ApplyProviderCheckEx(runID string, providerID int64, results []C
 		}
 
 	case replaceCurrent:
-		// Collect the provider's existing models up front so a complete check can
-		// drop models that have since disappeared from the provider's list.
-		var oldModels []string
-		if isComplete && len(results) > 0 {
-			rows, err := tx.Query(`SELECT model FROM current_results WHERE provider_id = ?`, providerID)
-			if err != nil {
-				return fmt.Errorf("load current models %d: %w", providerID, err)
+		if isComplete {
+			if _, err := tx.Exec("DELETE FROM current_results WHERE provider_id = ?", providerID); err != nil {
+				return err
 			}
-			for rows.Next() {
-				var m string
-				if err := rows.Scan(&m); err != nil {
-					rows.Close()
-					return fmt.Errorf("scan current model %d: %w", providerID, err)
-				}
-				oldModels = append(oldModels, m)
-			}
-			rows.Close()
 		}
-		newModels := make(map[string]bool, len(results))
 		for _, r := range results {
-			newModels[r.Model] = true
-		}
-
-		// Replace each tested model with this round's result verbatim.
-		for _, r := range results {
-			if _, err := tx.Exec(`DELETE FROM current_results WHERE provider_id = ? AND model = ?`, providerID, r.Model); err != nil {
-				return fmt.Errorf("delete current result %d/%s: %w", providerID, r.Model, err)
-			}
-			if _, err := tx.Exec(
-				`INSERT INTO current_results (provider_id, run_id, model, vendor, status, correct, answer, latency_ms, error_msg, has_reasoning, checked_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				providerID, runID, r.Model, r.Vendor, r.Status, r.Correct, r.Answer, r.LatencyMs, r.ErrorMsg, r.HasReasoning, ts,
-			); err != nil {
-				return fmt.Errorf("insert current result %d/%s: %w", providerID, r.Model, err)
-			}
-		}
-
-		// Remove models no longer in the provider's list (only safe on a complete check).
-		if isComplete && len(results) > 0 {
-			for _, model := range oldModels {
-				if !newModels[model] {
-					if _, err := tx.Exec(`DELETE FROM current_results WHERE provider_id = ? AND model = ?`, providerID, model); err != nil {
-						return fmt.Errorf("remove stale model %d/%s: %w", providerID, model, err)
-					}
-				}
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO current_results
+				(provider_id,run_id,model,vendor,status,correct,answer,latency_ms,error_msg,has_reasoning,checked_at)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+				providerID, runID, r.Model, r.Vendor, r.Status, r.Correct, r.Answer, r.LatencyMs, r.ErrorMsg, r.HasReasoning, ts); err != nil {
+				return err
 			}
 		}
 	}
@@ -287,39 +289,6 @@ func (s *Store) ApplyProviderCheckEx(runID string, providerID int64, results []C
 	}
 
 	return tx.Commit()
-}
-
-// IsTransientError returns true for errors that are likely temporary (transient
-// network / 5xx / timeout) rather than persistent (auth failure, empty model
-// list, 404). Used to decide whether a provider-level failure should clear the
-// current snapshot (persistent → the station is really down) or leave it intact
-// (transient → probably a passing network blip).
-//
-// COUPLING NOTE: These prefixes must match the error messages generated by
-// checker.DiagnoseError (internal/checker/chat.go). If error message formats
-// change there, update the prefixes here accordingly.
-func IsTransientError(errMsg string) bool {
-	if errMsg == "" {
-		return false
-	}
-	transientPrefixes := []string{
-		"Server error",      // 5xx
-		"Rate limited",      // 429
-		"Connection failed", // DNS, timeout, refused
-		"HTTP 502",          // Bad Gateway
-		"HTTP 503",          // Service Unavailable
-		"HTTP 522",          // Cloudflare origin unreachable
-		"HTTP 524",          // Cloudflare timeout
-	}
-	for _, prefix := range transientPrefixes {
-		if len(errMsg) >= len(prefix) && errMsg[:len(prefix)] == prefix {
-			return true
-		}
-	}
-	if strings.Contains(errMsg, "context deadline exceeded") || strings.Contains(errMsg, "context canceled") {
-		return true
-	}
-	return false
 }
 
 // GetLatestResults returns the most recent check result for each provider+model combination.
@@ -396,50 +365,27 @@ func scanCheckResults(rows *sql.Rows) ([]CheckResultRow, error) {
 	return result, rows.Err()
 }
 
-func (s *Store) InsertEvent(typ, prov, model, oldVal, newVal, message string) error {
-	_, err := s.db.Exec(`INSERT INTO events (type, provider, model, old_value, new_value, message) VALUES (?, ?, ?, ?, ?, ?)`,
-		typ, prov, model, oldVal, newVal, message)
-	return err
-}
-
-func (s *Store) GetRecentEvents(limit int) ([]EventRow, error) {
-	rows, err := s.db.Query(`SELECT id, type, provider, COALESCE(model, ''), COALESCE(old_value, ''), COALESCE(new_value, ''), message, read, created_at FROM events ORDER BY created_at DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var result []EventRow
-	for rows.Next() {
-		var r EventRow
-		err := rows.Scan(&r.ID, &r.Type, &r.Provider, &r.Model, &r.OldValue, &r.NewValue, &r.Message, &r.Read, &r.CreatedAt)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, r)
-	}
-	return result, rows.Err()
-}
-
-func (s *Store) GetUnreadEventCount() (int, error) {
-	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM events WHERE read = 0`).Scan(&count)
-	return count, err
-}
-
-func (s *Store) MarkEventsRead() error {
-	_, err := s.db.Exec(`UPDATE events SET read = 1 WHERE read = 0`)
-	return err
-}
-
 func (s *Store) UpdateProviderBalance(id int64, balance float64) error {
 	_, err := s.db.Exec(`UPDATE providers SET last_balance = ?, updated_at = datetime('now') WHERE id = ?`, balance, id)
 	return err
 }
 
-func (s *Store) RenameProvider(id int64, newName string) error {
-	_, err := s.db.Exec(`UPDATE providers SET name = ?, updated_at = datetime('now') WHERE id = ?`, newName, id)
-	return err
+// ObserveBalance records freshness separately from the last successful value.
+func (s *Store) ObserveBalance(id int64, remaining *float64, reason string) error {
+	if remaining == nil {
+		_, err := s.db.Exec("UPDATE providers SET balance_error=? WHERE id=?", reason, id)
+		return err
+	}
+	return s.db.QueryRow(`UPDATE providers SET last_balance=?, balance_checked_at=datetime('now'), balance_error='' WHERE id=? RETURNING id`, *remaining, id).Scan(&id)
+}
+
+func (s *Store) LastScheduledCheck() (time.Time, error) {
+	var t time.Time
+	err := s.db.QueryRow(`SELECT ended_at FROM check_runs WHERE trigger_type IN ('scheduled','warmup') AND status='completed' ORDER BY ended_at DESC LIMIT 1`).Scan(&t)
+	if err == sql.ErrNoRows {
+		return time.Time{}, nil
+	}
+	return t, err
 }
 
 // DeleteProvider removes a provider and all its associated data.
@@ -455,9 +401,11 @@ func (s *Store) DeleteProvider(id int64) error {
 		`DELETE FROM current_results WHERE provider_id = ?`,
 		`DELETE FROM fingerprint_results WHERE provider_id = ?`,
 		`DELETE FROM capabilities WHERE provider_id = ?`,
-		`DELETE FROM events WHERE provider = (SELECT name FROM providers WHERE id = ?)`,
-		`DELETE FROM providers WHERE id = ?`,
 	}
+	if s.legacyEvents {
+		stmts = append(stmts, `DELETE FROM events WHERE provider = (SELECT name FROM providers WHERE id = ?)`)
+	}
+	stmts = append(stmts, `DELETE FROM providers WHERE id = ?`)
 	for _, stmt := range stmts {
 		if _, err := tx.Exec(stmt, id); err != nil {
 			return fmt.Errorf("delete provider %d: %w", id, err)
@@ -480,9 +428,10 @@ func (s *Store) UpsertCapability(providerID int64, model, apiFormat string, basi
 			VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
 			ON CONFLICT(provider_id, model) DO UPDATE SET
 				responses_basic = COALESCE(excluded.responses_basic, capabilities.responses_basic),
-				responses_streaming = COALESCE(excluded.responses_streaming, capabilities.responses_streaming),
-				responses_tool_use = COALESCE(excluded.responses_tool_use, capabilities.responses_tool_use),
-				responses_tested_at = datetime('now'),
+				responses_streaming = CASE WHEN excluded.responses_basic=0 THEN excluded.responses_streaming ELSE COALESCE(excluded.responses_streaming,capabilities.responses_streaming) END,
+				responses_tool_use = CASE WHEN excluded.responses_basic=0 THEN excluded.responses_tool_use ELSE COALESCE(excluded.responses_tool_use,capabilities.responses_tool_use) END,
+				responses_tested_at = CASE WHEN excluded.responses_basic=0 OR (excluded.responses_basic IS NOT NULL AND excluded.responses_streaming IS NOT NULL AND excluded.responses_tool_use IS NOT NULL)
+				THEN datetime('now') ELSE COALESCE(capabilities.responses_tested_at, datetime('now')) END,
 				tested_at = datetime('now')
 		`, providerID, model, basic, streaming, toolUse)
 		return err
@@ -494,28 +443,49 @@ func (s *Store) UpsertCapability(providerID int64, model, apiFormat string, basi
 		ON CONFLICT(provider_id, model) DO UPDATE SET
 			streaming = COALESCE(excluded.streaming, capabilities.streaming),
 			tool_use = COALESCE(excluded.tool_use, capabilities.tool_use),
-			chat_tested_at = datetime('now'),
+			chat_tested_at = CASE WHEN excluded.streaming IS NOT NULL AND excluded.tool_use IS NOT NULL THEN datetime('now') ELSE COALESCE(capabilities.chat_tested_at,datetime('now')) END,
 			tested_at = datetime('now')
 	`, providerID, model, streaming, toolUse)
 	return err
 }
 
+func (s *Store) UpsertStreamTools(providerID int64, model string, required, supported bool) error {
+	column := "responses_optional_tools"
+	if required {
+		column = "responses_stream_tools"
+	}
+	tested := column + "_at"
+	_, err := s.db.Exec("INSERT INTO capabilities(provider_id,model,"+column+","+tested+",tested_at) VALUES(?,?,?,datetime('now'),datetime('now')) ON CONFLICT(provider_id,model) DO UPDATE SET "+column+"=excluded."+column+","+tested+"=excluded."+tested, providerID, model, supported)
+	return err
+}
+
+func (s *Store) NeedsFullCheck() (bool, error) {
+	var due bool
+	err := s.db.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM check_runs
+	WHERE mode='full' AND trigger_type IN ('scheduled','warmup') AND status='completed' AND providers_count>0 AND ended_at>=datetime('now','-24 hours'))`).Scan(&due)
+	return due, err
+}
+
 // CapabilityRow holds capability data for a model on a provider.
 type CapabilityRow struct {
-	ProviderID         int64
-	Model              string
-	Streaming          *bool
-	ToolUse            *bool
-	ChatTestedAt       sql.NullTime
-	ResponsesBasic     *bool
-	ResponsesStreaming *bool
-	ResponsesToolUse   *bool
-	ResponsesTestedAt  sql.NullTime
+	ResponsesOptionalTools   *bool
+	ResponsesOptionalToolsAt sql.NullTime
+	ProviderID               int64
+	Model                    string
+	Streaming                *bool
+	ToolUse                  *bool
+	ChatTestedAt             sql.NullTime
+	ResponsesBasic           *bool
+	ResponsesStreaming       *bool
+	ResponsesToolUse         *bool
+	ResponsesTestedAt        sql.NullTime
+	ResponsesStreamTools     *bool
+	ResponsesStreamToolsAt   sql.NullTime
 }
 
 func (s *Store) GetCapabilities(providerID int64) ([]CapabilityRow, error) {
 	rows, err := s.db.Query(`
-		SELECT provider_id, model, streaming, tool_use, chat_tested_at, responses_basic, responses_streaming, responses_tool_use, responses_tested_at
+		SELECT provider_id, model, streaming, tool_use, chat_tested_at, responses_basic, responses_streaming, responses_tool_use, responses_tested_at,responses_stream_tools,responses_stream_tools_at,responses_optional_tools,responses_optional_tools_at
 		FROM capabilities
 		WHERE provider_id = ?
 	`, providerID)
@@ -536,7 +506,7 @@ func (s *Store) GetCapabilities(providerID int64) ([]CapabilityRow, error) {
 			&r.ResponsesBasic,
 			&r.ResponsesStreaming,
 			&r.ResponsesToolUse,
-			&r.ResponsesTestedAt,
+			&r.ResponsesTestedAt, &r.ResponsesStreamTools, &r.ResponsesStreamToolsAt, &r.ResponsesOptionalTools, &r.ResponsesOptionalToolsAt,
 		); err != nil {
 			return nil, err
 		}
@@ -547,7 +517,7 @@ func (s *Store) GetCapabilities(providerID int64) ([]CapabilityRow, error) {
 
 func (s *Store) GetAllCapabilities() (map[int64]map[string]CapabilityRow, error) {
 	rows, err := s.db.Query(`
-		SELECT provider_id, model, streaming, tool_use, chat_tested_at, responses_basic, responses_streaming, responses_tool_use, responses_tested_at
+		SELECT provider_id, model, streaming, tool_use, chat_tested_at, responses_basic, responses_streaming, responses_tool_use, responses_tested_at,responses_stream_tools,responses_stream_tools_at,responses_optional_tools,responses_optional_tools_at
 		FROM capabilities
 	`)
 	if err != nil {
@@ -567,7 +537,7 @@ func (s *Store) GetAllCapabilities() (map[int64]map[string]CapabilityRow, error)
 			&r.ResponsesBasic,
 			&r.ResponsesStreaming,
 			&r.ResponsesToolUse,
-			&r.ResponsesTestedAt,
+			&r.ResponsesTestedAt, &r.ResponsesStreamTools, &r.ResponsesStreamToolsAt, &r.ResponsesOptionalTools, &r.ResponsesOptionalToolsAt,
 		); err != nil {
 			return nil, err
 		}
@@ -581,6 +551,7 @@ func (s *Store) GetAllCapabilities() (map[int64]map[string]CapabilityRow, error)
 
 // FingerprintRow represents a fingerprint result joined with provider info.
 type FingerprintRow struct {
+	AnswersJSON    string
 	ID             int64
 	ProviderID     int64
 	ProviderName   string
@@ -598,26 +569,38 @@ type FingerprintRow struct {
 
 func (s *Store) InsertFingerprintResult(providerID int64, model, vendor string, totalScore, l1, l2, l3, l4 int, expectedTier string, expectedMin int, verdict, selfIDVerdict, selfIDDetail, answersJSON string) error {
 	_, err := s.db.Exec(`
-		INSERT INTO fingerprint_results (provider_id, model, vendor, total_score, l1, l2, l3, l4, expected_tier, expected_min, verdict, self_id_verdict, self_id_detail, answers_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		providerID, model, vendor, totalScore, l1, l2, l3, l4, expectedTier, expectedMin, verdict, selfIDVerdict, selfIDDetail, answersJSON)
+		INSERT INTO fingerprint_results (provider_id, model, vendor, total_score, l1, l2, l3, l4, expected_tier, expected_min, verdict, self_id_verdict, self_id_detail, answers_json, evidence_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT evidence_key FROM providers WHERE id=?))`,
+		providerID, model, vendor, totalScore, l1, l2, l3, l4, expectedTier, expectedMin, verdict, selfIDVerdict, selfIDDetail, answersJSON, providerID)
 	return err
 }
 
 // GetLatestFingerprints returns the most recent fingerprint result per provider+model.
 func (s *Store) GetLatestFingerprints() ([]FingerprintRow, error) {
+	return s.latestFingerprints(false, false)
+}
+
+func (s *Store) RoutingFingerprints() ([]FingerprintRow, error) {
+	return s.latestFingerprints(true, false)
+}
+func (s *Store) FingerprintReport() ([]FingerprintRow, error) {
+	return s.latestFingerprints(false, true)
+}
+
+func (s *Store) latestFingerprints(usableOnly, withAnswers bool) ([]FingerprintRow, error) {
 	rows, err := s.db.Query(`
 		SELECT fr.id, fr.provider_id, p.name, fr.model, fr.vendor,
 		       fr.total_score, COALESCE(fr.l1,0), COALESCE(fr.l2,0), COALESCE(fr.l3,0), COALESCE(fr.l4,0),
 		       COALESCE(fr.expected_tier,'?'), COALESCE(fr.expected_min,0), fr.verdict,
-		       COALESCE(fr.self_id_verdict,''), COALESCE(fr.self_id_detail,''), fr.checked_at
+		       COALESCE(fr.self_id_verdict,''), COALESCE(fr.self_id_detail,''), fr.checked_at,CASE WHEN ? THEN COALESCE(fr.answers_json,'') ELSE '' END
 		FROM fingerprint_results fr
 		JOIN providers p ON p.id = fr.provider_id
-		WHERE fr.id IN (
-			SELECT MAX(id) FROM fingerprint_results GROUP BY provider_id, model
+		WHERE fr.evidence_key=p.evidence_key AND fr.id IN (
+			SELECT MAX(f.id) FROM fingerprint_results f JOIN providers p2 ON p2.id=f.provider_id
+			WHERE f.evidence_key=p2.evidence_key AND (NOT ? OR f.verdict NOT LIKE 'NETWORK%') GROUP BY f.provider_id, f.model
 		)
 		ORDER BY p.name, fr.model
-	`)
+	`, withAnswers, usableOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -629,11 +612,40 @@ func (s *Store) GetLatestFingerprints() ([]FingerprintRow, error) {
 		err := rows.Scan(&r.ID, &r.ProviderID, &r.ProviderName, &r.Model, &r.Vendor,
 			&r.TotalScore, &r.L1, &r.L2, &r.L3, &r.L4,
 			&r.ExpectedTier, &r.ExpectedMin, &r.Verdict,
-			&r.SelfIDVerdict, &r.SelfIDDetail, &r.CheckedAt)
+			&r.SelfIDVerdict, &r.SelfIDDetail, &r.CheckedAt, &r.AnswersJSON)
 		if err != nil {
 			return nil, err
 		}
 		result = append(result, r)
 	}
 	return result, rows.Err()
+}
+
+type CheckRun struct {
+	ID, Mode, Status, Trigger, Summary string
+	StartedAt                          time.Time
+	EndedAt                            sql.NullTime
+	Providers, Models, OK, Correct     int
+}
+
+func (s *Store) CheckRun(id string) (CheckRun, []CheckResultRow, error) {
+	var run CheckRun
+	query := `SELECT id,mode,status,trigger_type,COALESCE(summary,''),started_at,ended_at,providers_count,models_count,ok_count,correct_count FROM check_runs`
+	var row *sql.Row
+	if id == "latest" {
+		row = s.db.QueryRow(query + " ORDER BY started_at DESC,rowid DESC LIMIT 1")
+	} else {
+		row = s.db.QueryRow(query+" WHERE id=?", id)
+	}
+	if err := row.Scan(&run.ID, &run.Mode, &run.Status, &run.Trigger, &run.Summary, &run.StartedAt, &run.EndedAt, &run.Providers, &run.Models, &run.OK, &run.Correct); err != nil {
+		return run, nil, err
+	}
+	rows, err := s.db.Query(`SELECT cr.id,cr.run_id,cr.provider_id,p.name,cr.model,cr.vendor,cr.status,cr.correct,COALESCE(cr.answer,''),cr.latency_ms,COALESCE(cr.error_msg,''),cr.has_reasoning,cr.checked_at
+	FROM check_results cr JOIN providers p ON cr.provider_id=p.id WHERE run_id=? ORDER BY p.name,cr.model`, run.ID)
+	if err != nil {
+		return run, nil, err
+	}
+	defer rows.Close()
+	results, err := scanCheckResults(rows)
+	return run, results, err
 }

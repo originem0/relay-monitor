@@ -16,19 +16,33 @@ import (
 var schemaSQL string
 
 type Store struct {
-	db *sql.DB
+	db           *sql.DB
+	legacyEvents bool // Old message rows still follow retention and provider deletion.
 }
 
 func New(dbPath string) (*Store, error) {
 	// Ensure directory exists
 	dir := filepath.Dir(dbPath)
 	if dir != "." && dir != "" {
-		os.MkdirAll(dir, 0755)
+		if err := os.MkdirAll(dir, 0750); err != nil {
+			return nil, err
+		}
 	}
 
 	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(wal)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
+	}
+
+	// An existing snapshot table may legitimately be empty after a provider was
+	// cleared. Only pre-snapshot databases are eligible for the history migration.
+	s := &Store{db: db}
+	var hadSnapshot bool
+	if err := db.QueryRow(`SELECT
+		EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='current_results'),
+		EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='events')`).Scan(&hadSnapshot, &s.legacyEvents); err != nil {
+		db.Close()
+		return nil, err
 	}
 
 	// Run schema migration
@@ -42,6 +56,14 @@ func New(dbPath string) (*Store, error) {
 	// else — a real migration failure used to be swallowed here, silently leaving
 	// the schema wrong until an INSERT failed with "no such column".
 	migrations := []string{
+		`ALTER TABLE capabilities ADD COLUMN responses_optional_tools BOOLEAN`,
+		`ALTER TABLE capabilities ADD COLUMN responses_optional_tools_at DATETIME`,
+		`ALTER TABLE providers ADD COLUMN balance_checked_at DATETIME`,
+		`ALTER TABLE providers ADD COLUMN balance_error TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE capabilities ADD COLUMN responses_stream_tools BOOLEAN`,
+		`ALTER TABLE capabilities ADD COLUMN responses_stream_tools_at DATETIME`,
+		`ALTER TABLE providers ADD COLUMN evidence_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE fingerprint_results ADD COLUMN evidence_key TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE providers ADD COLUMN last_error TEXT DEFAULT ''`,
 		`ALTER TABLE capabilities ADD COLUMN chat_tested_at DATETIME`,
 		`ALTER TABLE capabilities ADD COLUMN responses_basic BOOLEAN`,
@@ -67,7 +89,6 @@ func New(dbPath string) (*Store, error) {
 
 	// Backfill migrations (idempotent UPDATEs); a failure here is worth surfacing.
 	backfills := []string{
-		`UPDATE capabilities SET responses_basic = 1 WHERE responses_basic IS NULL AND (responses_streaming = 1 OR responses_tool_use = 1)`,
 		`UPDATE capabilities SET chat_tested_at = tested_at WHERE chat_tested_at IS NULL AND (streaming IS NOT NULL OR tool_use IS NOT NULL)`,
 		`UPDATE capabilities SET responses_tested_at = tested_at WHERE responses_tested_at IS NULL AND (responses_basic IS NOT NULL OR responses_streaming IS NOT NULL OR responses_tool_use IS NOT NULL)`,
 	}
@@ -77,14 +98,15 @@ func New(dbPath string) (*Store, error) {
 		}
 	}
 
-	s := &Store{db: db}
 	if err := s.AbortRunningCheckRuns("aborted during restart"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("abort stale runs: %w", err)
 	}
-	if err := s.seedCurrentResultsFromHistoryIfEmpty(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("seed current results: %w", err)
+	if !hadSnapshot {
+		if err := s.seedCurrentResultsFromHistoryIfEmpty(); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("seed current results: %w", err)
+		}
 	}
 
 	return s, nil
@@ -115,23 +137,20 @@ func (s *Store) Cleanup(retentionDays int) error {
 	if err != nil {
 		return err
 	}
-	// Keep only recent events
-	_, err = s.db.Exec(`DELETE FROM events WHERE created_at < datetime('now', ? || ' days')`, -retentionDays)
-	if err != nil {
-		return err
+	if s.legacyEvents {
+		if _, err := s.db.Exec(`DELETE FROM events WHERE created_at < datetime('now', ? || ' days')`, -retentionDays); err != nil {
+			return err
+		}
 	}
 	// Clean old check runs
 	_, err = s.db.Exec(`DELETE FROM check_runs WHERE started_at < datetime('now', ? || ' days')`, -retentionDays)
 	if err != nil {
 		return err
 	}
-	// VACUUM rewrites the entire DB file and holds a write lock throughout.
-	// Run it synchronously: Cleanup already executes on a background cadence,
-	// and an unsupervised `go db.Exec` discarded errors while concurrent
-	// writers silently ate busy_timeout failures with nothing in the logs.
-	if _, err := s.db.Exec(`VACUUM`); err != nil {
-		return fmt.Errorf("vacuum: %w", err)
+	if _, err := s.db.Exec("DELETE FROM response_owners WHERE expires_at<=datetime('now')"); err != nil {
+		return err
 	}
+	// SQLite reuses freed pages. A full VACUUM here would block live writers.
 	return nil
 }
 
@@ -144,109 +163,20 @@ func (s *Store) seedCurrentResultsFromHistoryIfEmpty() error {
 		return nil
 	}
 
-	runRows, err := s.db.Query(`
-		SELECT cr.provider_id, cr.run_id, MAX(cr.id) AS max_result_id
-		FROM check_results cr
-		JOIN check_runs runs ON runs.id = cr.run_id
-		WHERE runs.status = 'completed'
-		  AND runs.trigger_type != 'warmup'
-		  AND (runs.mode = 'full' OR runs.trigger_type = 'scheduled')
-		GROUP BY cr.provider_id, cr.run_id
-		ORDER BY cr.provider_id, max_result_id DESC
+	_, err = s.db.Exec(`
+		WITH eligible AS (
+			SELECT cr.*, MAX(cr.id) OVER (PARTITION BY cr.provider_id, cr.run_id) AS run_order
+			FROM check_results cr JOIN check_runs r ON r.id = cr.run_id
+			WHERE r.status = 'completed' AND r.trigger_type != 'warmup'
+			  AND (r.mode = 'full' OR r.trigger_type = 'scheduled')
+		), ranked AS (
+			SELECT *, MAX(run_order) OVER (PARTITION BY provider_id) AS latest,
+			       ROW_NUMBER() OVER (PARTITION BY provider_id, run_id, model ORDER BY id DESC) AS duplicate
+			FROM eligible
+		)
+		INSERT INTO current_results(provider_id,run_id,model,vendor,status,correct,answer,latency_ms,error_msg,has_reasoning,checked_at)
+		SELECT provider_id,run_id,model,vendor,status,correct,answer,latency_ms,error_msg,has_reasoning,checked_at
+		FROM ranked WHERE run_order=latest AND duplicate=1 AND checked_at >= datetime('now','-48 hours')
 	`)
-	if err != nil {
-		return err
-	}
-	defer runRows.Close()
-
-	chosenRunByProvider := make(map[int64]string)
-	for runRows.Next() {
-		var providerID int64
-		var runID string
-		var maxResultID int64
-		if err := runRows.Scan(&providerID, &runID, &maxResultID); err != nil {
-			return err
-		}
-		if _, ok := chosenRunByProvider[providerID]; !ok {
-			chosenRunByProvider[providerID] = runID
-		}
-	}
-	if err := runRows.Err(); err != nil {
-		return err
-	}
-	if len(chosenRunByProvider) == 0 {
-		return nil
-	}
-
-	rows, err := s.db.Query(`
-		SELECT cr.run_id, cr.provider_id, cr.model, cr.vendor, cr.status, cr.correct,
-		       COALESCE(cr.answer, ''), cr.latency_ms, COALESCE(cr.error_msg, ''), cr.has_reasoning
-		FROM check_results cr
-		JOIN check_runs runs ON runs.id = cr.run_id
-		WHERE runs.status = 'completed'
-		  AND runs.trigger_type != 'warmup'
-		  AND (runs.mode = 'full' OR runs.trigger_type = 'scheduled')
-		ORDER BY cr.provider_id, cr.id ASC
-	`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	type seedRow struct {
-		runID      string
-		providerID int64
-		result     CheckResultInput
-	}
-
-	var snapshotRows []seedRow
-	for rows.Next() {
-		var row seedRow
-		if err := rows.Scan(
-			&row.runID,
-			&row.providerID,
-			&row.result.Model,
-			&row.result.Vendor,
-			&row.result.Status,
-			&row.result.Correct,
-			&row.result.Answer,
-			&row.result.LatencyMs,
-			&row.result.ErrorMsg,
-			&row.result.HasReasoning,
-		); err != nil {
-			return err
-		}
-		if chosenRunByProvider[row.providerID] != row.runID {
-			continue
-		}
-		snapshotRows = append(snapshotRows, row)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(snapshotRows) == 0 {
-		return nil
-	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.Exec(`DELETE FROM current_results`); err != nil {
-		return err
-	}
-	for _, row := range snapshotRows {
-		if _, err := tx.Exec(
-			`INSERT INTO current_results (provider_id, run_id, model, vendor, status, correct, answer, latency_ms, error_msg, has_reasoning, checked_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
-			row.providerID, row.runID, row.result.Model, row.result.Vendor, row.result.Status, row.result.Correct,
-			row.result.Answer, row.result.LatencyMs, row.result.ErrorMsg, row.result.HasReasoning,
-		); err != nil {
-			return err
-		}
-	}
-
-	return tx.Commit()
+	return err
 }

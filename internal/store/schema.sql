@@ -90,20 +90,7 @@ CREATE TABLE IF NOT EXISTS capabilities (
     PRIMARY KEY (provider_id, model)
 );
 
-CREATE TABLE IF NOT EXISTS events (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    type        TEXT NOT NULL,
-    provider    TEXT NOT NULL,
-    model       TEXT,
-    old_value   TEXT,
-    new_value   TEXT,
-    message     TEXT NOT NULL,
-    read        BOOLEAN DEFAULT 0,
-    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS idx_events_unread ON events(read, created_at);
 CREATE INDEX IF NOT EXISTS idx_fp_prov_model ON fingerprint_results(provider_id, model, checked_at);
-CREATE INDEX IF NOT EXISTS idx_events_provider ON events(provider);
 
 CREATE TABLE IF NOT EXISTS proxy_traces (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,3 +109,13 @@ CREATE TABLE IF NOT EXISTS proxy_traces (
 CREATE INDEX IF NOT EXISTS idx_pt_time ON proxy_traces(received_at);
 CREATE INDEX IF NOT EXISTS idx_pt_model ON proxy_traces(model, received_at);
 CREATE INDEX IF NOT EXISTS idx_pt_status ON proxy_traces(final_status, received_at);
+
+-- Only the opaque response ID hash and owner are needed to continue a session.
+CREATE TABLE IF NOT EXISTS response_owners (
+    id_hash TEXT PRIMARY KEY,
+    provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    evidence_key TEXT NOT NULL,
+    ambiguous BOOLEAN NOT NULL DEFAULT 0,
+    expires_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_response_owner_expiry ON response_owners(expires_at);

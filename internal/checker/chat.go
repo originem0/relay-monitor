@@ -56,9 +56,10 @@ func Chat(ctx context.Context, client *http.Client, baseURL, apiKey, modelID, pr
 	case "responses":
 		url = base + "/responses"
 		payload, err = json.Marshal(map[string]any{
-			"model": modelID,
-			"input": []map[string]string{{"role": "user", "content": prompt}},
-			"store": false,
+			"model":             modelID,
+			"input":             []map[string]string{{"role": "user", "content": prompt}},
+			"store":             false,
+			"max_output_tokens": opts.maxTokens(),
 		})
 	case "anthropic":
 		url = base + "/messages"
@@ -102,6 +103,7 @@ func Chat(ctx context.Context, client *http.Client, baseURL, apiKey, modelID, pr
 	defer resp.Body.Close()
 
 	body, tooLarge, readErr := readLimited(resp.Body)
+	elapsed = time.Since(start)
 	if readErr != nil {
 		return &ChatResponse{
 			OK:      false,
@@ -147,10 +149,6 @@ func Chat(ctx context.Context, client *http.Client, baseURL, apiKey, modelID, pr
 		content, reasoning = parseAnthropicOutput(raw)
 	default:
 		content, reasoning = parseChatOutput(raw)
-	}
-
-	if content == "" && reasoning != "" {
-		content = reasoning
 	}
 
 	return &ChatResponse{
@@ -241,6 +239,9 @@ func strVal(m map[string]any, key string) string {
 // DiagnoseError translates an HTTP error code + body into an actionable
 // diagnostic message. Port of Python _diagnose_error (lines 224-259).
 func DiagnoseError(code int, body string, apiKey string) string {
+	if apiKey != "" {
+		body = strings.ReplaceAll(body, apiKey, "[redacted]")
+	}
 	var msg string
 	if body != "" && strings.HasPrefix(strings.TrimSpace(body), "{") {
 		var ej map[string]any

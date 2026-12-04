@@ -1,20 +1,19 @@
 # Relay Monitor
 
-OpenAI 兼容中转站监控面板 + 智能路由代理。单二进制部署，浏览器 Dashboard，自动巡检 + 手动检测，模型真伪鉴别，一个 Key 统一对外。
+OpenAI 兼容中转站监控面板 + 智能路由代理。单二进制部署，浏览器 Dashboard，自动巡检 + 手动检测，能力回归，一个代理 Key 统一对外。
 
-更完整的系统重设计和交互/接口/数据模型说明见 [docs/system-redesign.md](docs/system-redesign.md)。如果你想继续扩这个项目，先看那份文档，再决定改代码，不然只会继续把语义搞散。
+本文介绍当前版本的部署、配置和操作。[系统重设计](docs/system-redesign.md)、[设计补全](docs/design-supplement.md)和[基线工程审查](docs/code-review-cc25b08.md)记录了设计演进。
 
 ## 功能
 
 - **Dashboard 总览** — 站点卡片网格，健康分/余额/正确率/延迟一目了然，支持搜索过滤（站点名称或 URL）
 - **模型视图** — 跨站点聚合，按模型维度查看哪个站最好用，指纹筛选/排序，一键复制配置（Claude Code / Codex CLI / OpenCode）
-- **指纹鉴别** — 10 道分层数学/推理题，检测模型是否被降级或替换，结果反馈到路由评分，进度实时显示在 TASK PROGRESS 面板
+- **能力回归** — 按需运行十道固定题，记录有效题数、模型自述和实际回答，便于跨轮比较。路由只使用有观测的样本。
 - **智能路由代理** — 统一 `/v1` 端点，多维评分 + 实时反馈 + 自动 failover + 重试超时递减
-- **能力探测** — 自动检测 tool_use / streaming 支持，标注 Claude Code 兼容性（仅限 Claude 模型）
-- **余额监控** — 每次检测自动刷新余额，获取失败时 Dashboard 显示提示
-- **变更检测** — 每次巡检与上次对比，模型新增/移除/状态变化自动记录
+- **能力探测** — 按真实流量验证流、工具及组合能力，Claude Code 标记要求对应的 Messages 探测记录
+- **余额监控** — 为提供面板令牌的站点尝试刷新余额，显示最近一次成功结果和查询状态
 - **SSE 实时推送** — 巡检和指纹检测进度实时展示，30s 心跳保活穿透 nginx/CDN 空闲断连，断线自动重连
-- **站点管理** — Web UI 添加/编辑/删除站点，操作即时同步到数据库和配置文件
+- **站点管理** — Web 上管理站点，展开编辑即可查看已保存的凭据、选择客户端协议和设置出站方式
 - **安全防护** — CSRF Origin/Referer 校验、XSS 转义、Provider 名称和 URL 格式验证
 
 ## 快速开始
@@ -24,12 +23,12 @@ OpenAI 兼容中转站监控面板 + 智能路由代理。单二进制部署，�
 go build -o relay-monitor .
 
 # 准备配置
-cp config.toml.example config.toml       # 应用配置（proxy key 留空则启动时自动生成）
-cp providers.json.example providers.json # 编辑填入你的中转站信息
+install -m 600 config.toml.example config.toml       # 应用配置（proxy key 留空则启动时自动生成）
+install -m 600 providers.json.example providers.json # 编辑填入你的中转站信息
 
-# 启动 Dashboard（默认 :8080）
+# 启动 Dashboard（此配置示例监听 8090）
 ./relay-monitor
-# 打开 http://localhost:8080
+# 打开 http://127.0.0.1:8090
 ```
 
 > config.toml 与 providers.json 都含凭据，已被 .gitignore 忽略，不要提交到公开仓库。
@@ -49,11 +48,30 @@ go build -o relay-monitor .
 listen = "127.0.0.1:8090"
 external_url = "https://your-domain.com"    # 面板显示的外网地址
 
-# 用 systemd 管理
-sudo systemctl enable --now relay-monitor
-
-# nginx 反代 + Basic Auth 保护 Dashboard，/v1/ 路径走 Bearer token
+# nginx 的管理路径配置 Basic Auth，/v1/ 保留代理 Bearer 鉴权
 ```
+
+默认管理入口仅接受回环连接及本机 Host。通过本机反代访问时将 `external_url` 设为浏览器实际访问的地址，并在反代上为页面和 `/api/v1/` 配置管理员认证。应用的 `admin_password` 可以在 `config.toml` 顶层设置，用户名为 `admin`，远程连接应使用 TLS。nginx 和应用分别执行 Basic Auth 时，可在管理 location 的私有 include 中设置后端 Authorization，推理 location 直接转发调用方的 Bearer。配置文件和生成的密钥文件应仅服务账户可读写。
+
+systemd 示例可保存为 `/etc/systemd/system/relay-monitor.service`。将账户和路径替换为实际安装位置。
+
+```ini
+[Unit]
+Description=Relay Monitor
+After=network-online.target
+
+[Service]
+User=relay-monitor
+WorkingDirectory=/opt/relay-monitor
+ExecStart=/opt/relay-monitor/relay-monitor
+UMask=0077
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+安装 unit 后运行 `systemctl daemon-reload` 和 `systemctl enable --now relay-monitor`。
 
 如果你不需要 systemd，直接在宿主机启动也完全可行：
 
@@ -61,7 +79,7 @@ sudo systemctl enable --now relay-monitor
 ./relay-monitor
 ```
 
-项目数据默认落在 `./data/relay-monitor.db`，配置从当前工作目录的 `config.toml` 和 `providers.json` 读取。你用什么目录启动，就在那个目录维护状态。
+示例配置将数据存到 `./data/relay-monitor.db`。省略 `data_dir` 时数据库位于当前目录，名为 `relay-monitor.db`，配置从当前工作目录的 `config.toml` 和 `providers.json` 读取。你用什么目录启动，就在那个目录维护状态。
 
 ## 智能路由代理
 
@@ -70,7 +88,7 @@ sudo systemctl enable --now relay-monitor
 ```toml
 [proxy]
 enabled = true
-api_key = "sk-relay-your-key"    # 留空则每次启动用 crypto/rand 随机生成（不持久化，重启即变；要固定就写在这里）
+api_key = "sk-relay-your-key"    # 留空则每次启动用 crypto/rand 随机生成（本次值保存在 data_dir/proxy-api.key，重启轮换）
 request_timeout = "30s"
 stream_first_byte_timeout = "30s"
 stream_idle_timeout = "60s"
@@ -83,16 +101,16 @@ max_responses_body_bytes = 2097152    # /v1/responses 更严格，默认 2 MiB
 
 ```bash
 # 查看可用模型
-curl http://localhost:8080/v1/models -H "Authorization: Bearer sk-relay-your-key"
+curl http://127.0.0.1:8090/v1/models -H "Authorization: Bearer sk-relay-your-key"
 
 # Chat Completions（自动路由到最佳站点）
-curl http://localhost:8080/v1/chat/completions \
+curl http://127.0.0.1:8090/v1/chat/completions \
   -H "Authorization: Bearer sk-relay-your-key" \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-5.2","messages":[{"role":"user","content":"hi"}]}'
 
 # Responses API（同样支持，自动路由）
-curl http://localhost:8080/v1/responses \
+curl http://127.0.0.1:8090/v1/responses \
   -H "Authorization: Bearer sk-relay-your-key" \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-5.4","input":"hi"}'
@@ -126,7 +144,7 @@ Claude Code 使用 Anthropic API 格式，不能直接对接 OpenAI 兼容 proxy
 }
 ```
 
-模型视图中的「配置」按钮会自动判断：只有 Claude 模型且支持 tool_use + streaming 时才显示 Claude Code 配置。
+模型页的「配置」会在站点使用 Anthropic Messages、基础检测通过且近 48 小时内确认支持工具调用和流式传输时提供 Claude Code 直连配置。生成的客户端配置使用占位密钥，请按目标端点填入代理 Key 或站点 API Key。
 
 ### 路由评分
 
@@ -136,32 +154,32 @@ Claude Code 使用 Anthropic API 格式，不能直接对接 OpenAI 兼容 proxy
 |------|------|------|----------|
 | 延迟 | 40% | 巡检测得的响应时间 | 每次巡检 |
 | 健康分 | 30% | 站点正确率 | 每次巡检 |
-| 指纹分 | 30% | 模型真伪鉴别得分 | 指纹检测后 |
+| 指纹分 | 30% | 最近一次有效能力样本 | 指纹检测后 |
 
-计算后乘以站点的 **Priority 倍数**（默认 1.0）。设 1.5 = 同等条件下优先，2.0 = 几乎锁定首选。
+缺少有效指纹样本时按 4:3 重新归一化延迟与健康分。计算后乘以站点的 **Priority 倍数**（默认 1.0）和站点状态系数。选路先按请求兼容级别排序，从最佳级别分数最高的最多三个候选中按权重选首站。增大 Priority 会提高竞争权重。
 
 在此基础上叠加两层实时修正：
 
 - **错误率惩罚**（每次请求实时计算）：10 分钟滑动窗口，分数 × (1 - 错误率)。最少 5 个请求后才生效
-- **Circuit Breaker**（每次请求实时检查）：Suspect 状态分数 × 0.5，Open 状态直接跳过；HalfOpen 只允许 1 个探测请求，其余并发请求会直接跳过该站，避免把半死不活的站点再次打穿
+- **Circuit Breaker**（每次请求实时检查）会降低 Suspect 和 HalfOpen 的分数，通常跳过 Open 候选。HalfOpen 每次只放行一个恢复探测。
 
 ### Failover
 
-请求失败时自动切换到下一个候选站点。重试使用递减超时（30s → 15s → 7.5s，最低 5s），避免总等待时间过长。
+请求在写出响应前遇到可重试错误时会尝试下一个候选，默认最多换站两次。默认普通请求超时和流式首字节超时依次为 30、15、7.5 秒，重试下限为 5 秒。
 
 | 上游返回 | 行为 | 触发 Breaker |
 |----------|------|-------------|
-| 5xx / 429 | 立即换站 | 是（连续 3 次 → 熔断 60s） |
-| 404 | 立即换站 | 是（站点已不提供该模型，熔断后由冷却+半开探测再放行，避免每个请求都白打一次） |
-| 401 / 403 | 立即换站 | 是（key 失效/额度耗尽属于持续性故障，不熔断会让它在错误率窗口每次归零后又重新吃流量，每请求白打一轮；冷却+半开探测在条件解除后再放行） |
+| 5xx / 429 | 尝试下一站 | 计入失败窗口 |
+| 404 | 尝试下一站 | 计入失败窗口 |
+| 401 / 403 | 尝试下一站 | 计入失败窗口。具体原因查看上游响应 |
 | 413 | 立即换站 | 否（请求体过大，换站可能命中更大上下文的站点） |
 | 其他 4xx | 不换站，透传给客户端 | 否 |
 
 ### 错误率统计
 
-错误率按 **(站点, 模型)** 粒度独立统计，10 分钟滑动窗口，窗口过期后计数器归零。
+错误率按 **(站点、模型、端点)** 独立统计。窗口由最近十个分钟桶组成，读取时排除过期样本。
 
-**什么算错误**：proxy 转发请求后，上游返回非 200 的响应（5xx、429、401、403、404、其他 4xx）或网络超时/连接失败，都记为一次错误。
+上游服务、协议和连接错误计入质量惩罚。下游取消、输入错误及请求超出某站预算不会拖低其他请求形状的健康度。所有候选均限流或均拒绝请求大小时分别保留 429 或 413。
 
 **Failover 中的独立计算**：每次 failover 重试都是独立的一次记录。例如请求 `gpt-5.4`，proxy 先试站点 A 返回 503，再试站点 B 返回 200——站点 A 记 1 次请求 + 1 次错误，站点 B 记 1 次请求 + 0 次错误。用户侧这次请求是成功的，但站点 A 的错误率会上升。
 
@@ -171,7 +189,7 @@ Claude Code 使用 Anthropic API 格式，不能直接对接 OpenAI 兼容 proxy
 
 ### Circuit Breaker
 
-针对每个 (站点, 模型) 对独立维护状态：
+针对每个站点、模型和端点独立维护状态：
 
 ```
 Healthy → (2次失败) → Suspect → (3次失败) → Open → (60s冷却) → HalfOpen
@@ -180,59 +198,56 @@ Healthy → (2次失败) → Suspect → (3次失败) → Open → (60s冷却) �
                                                          失败 → Open
 ```
 
-`HalfOpen` 不是“降权继续放流量”，而是单探测闸门。只有一个请求能进去验证恢复情况，其他请求直接选下一个候选。
+失败计数窗口为 5 分钟。半开探测成功后恢复 Healthy，失败时重新冷却。符合条件的候选全部熔断时，服务可在冷却期间额外放行一次恢复探测。
 
 ### API 格式兼容
 
-同时支持 `/v1/chat/completions` 和 `/v1/responses` 两种端点。路由不做静态格式过滤——大多数 OpenAI 兼容中转站同时支持两种格式，proxy 会将请求原样转发到对应路径。如果某个站不支持 `/v1/responses`，上游返回 404 后自动 failover 到下一个候选，错误率惩罚会逐渐降低该站在此路径上的优先级，实现动态学习。
+代理分别处理 Chat Completions 和 Responses，按端点、流式、工具需求、联合能力样本、运行时错误率与熔断状态选站。Responses 的可选工具和强制工具使用各自的联合能力记录。Anthropic Messages 兼容结果可用于生成站点直连配置。
 
-### Responses 可靠性
+### Responses 与流式转发
 
-`/v1/responses` 不再只是“上游回什么就原样透传什么”。
-
-- 非流式返回会先校验结构；缺少关键字段的假 200 响应会被判为失败并自动切到下一个站点
-- 非流式上游响应体最多缓冲 32 MiB；超出按协议错误处理并 failover，不会让异常上游把代理内存打爆
-- 流式返回会先看首个事件；如果首帧就是畸形数据，proxy 会直接 failover，不把垃圾流量转给下游
-- 如果流已经开始发送，后续才发现上游不满足必要约束（例如该请求要求 tool call，但流里根本没有），proxy 会返回协议错误，而不是继续把错误 payload 包装成“成功”
-- `responses` 能力会按热模型优先补测，`gpt-5.4 / gpt-5 / gpt-4.1 / o1/o3/o4 / codex` 这一类不会再被冷门模型挤掉探测名额
-- 代理现在在应用层对请求体做显式预算控制：超出 `proxy.max_request_body_bytes` 或 `proxy.max_responses_body_bytes` 时直接返回 JSON 版 `413 request_too_large`，不再让 nginx 或上游吐 HTML 错误页
-
-这块的目的很直接：别再让下游收到一个看着像成功、实际 `output[0].type` 都取不出来的假响应。
+- 代理在协议终态检查输出和所需工具。传输提前 EOF 时将已写响应记作 partial，已取消的客户端停止换站。
+- `previous_response_id` 绑定产生它的站点与配置版本。映射保存 30 天，`store=false` 的新结果跳过保存。未知引用返回 409，原站暂时不可用返回 503。升级前且没有归属记录的会话可重传对话历史。
+- 托管工具在执行结果不明时停止跨站重放。代理向上游传递调用方提供的 `Idempotency-Key`。普通无状态推理在响应丢失后重试仍可能在多个供应商产生费用。
+- 全局请求体默认 8 MiB，Responses 默认 2 MiB，非流式上游正文最多缓冲 32 MiB。
 
 ### 巡检与手动刷新
 
-- 服务启动后会立刻跑一次全量 warmup；这期间 `checking=true` 是正常现象，不是卡死
-- 定时巡检**每轮重新读取当前站点列表**。通过 Web UI 增删改的站点立刻进入下一轮巡检，不需要重启进程
-- 全量巡检期间路由表继续使用上一份快照，巡检 **结束后统一重建一次**（而不是每完成一站重建一次）；期间站点真实故障由运行时 Circuit Breaker 兜底
-- `POST /api/v1/check/trigger/{name}` 的单站手动检查现在不只写 `check_results`，还会立刻刷新 capability，并重建 proxy 路由表
-- capability 探测结果按 chat / responses 分开存储，带独立时间戳；短暂探测失败不会把旧的已知能力硬覆盖成 `false`
+调度默认每 8 小时触发。距上次定时全量达到 24 小时会执行全量，期间执行快速巡检。已有快照时，重启会根据上次定时任务的结束时间恢复调度。首轮安装立即检测。
 
-### 单站模型上限
+快速巡检优先检查过去七天经代理请求过的模型和顶层 `watch_models` 名单。尚无需求记录及关注项时，以各厂商旗舰作为初始样本。全量每站最多检查 40 个模型，先分配关注与活跃模型，再按厂商分配剩余名额。设 `max_models_per_provider = 0` 可取消上限。近期高频请求的 Responses 形状在候选站共享探测优先级，以覆盖备用站。
 
-`max_models_per_provider`（默认 40）限制单个站点每轮被检测的模型数。少数中转站会挂出几百个模型——实测有一家 276 个，占了整轮巡检请求量的 76%，而其中只有 7 个真的能用。全量打它既拖慢巡检，也是被风控的主要来源。
+打开「最近检测」可以查看本轮状态、逐模型结果和历史链接，也可以取消运行中的任务。站点详情的「测试当前站点模型」会启动一次单站全量巡检。详情页模型表上方显示快照更新时间和对应任务的链接。
 
-选取规则是**按厂商轮转取最强**：先把模型按厂商分组、组内按 flagship 排序，然后一轮一轮地从每个厂商各取一个，直到达到上限。这保证每家厂商的头号模型一定入选，不会出现"200 个 GPT 变体把唯一的 Claude 模型挤掉"。
+在「模型」展开目标模型，点击「检查流式兼容」会向当前基础检测通过且开启路由的候选发一次单轮 Responses 流式探测，允许模型自行选择工具。「高级检查」提供强制调用和工具结果往返。自动选择允许完整文本响应，强制调用验证工具名、调用 ID、参数与协议终态。单轮得出明确结论后会更新相应的选路证据。检查依据上游计费规则产生用量。
 
-关键是它**确定性**——每轮选出的是同一批模型，不是轮换抽样。这是被快照语义逼出来的：`current_results` 是严格替换式的，且 48h 未刷新即过期，8h 一轮意味着一个模型最多只有 6 次被抽中的机会。在 276 个模型的站上，任何有意义的抽样率都会让绝大部分模型在轮到之前就过期。固定 top-N 则每轮都被重测，永不过期。
+模型页的「工具结果往返」可手动模拟无状态 Responses 客户端。第一轮用虚构订单检查函数选择和参数。收到一次正确的取件码查询后，本地生成取件码，第二轮向同一站点发送合成对话、上游返回的输出项和对应 `call_id` 的 `function_call_output`。流正常结束且最终答复准确返回取件码，整次检查才通过。自动模式下模型直接回复文字时，任务记录“未观察到工具往返”。结果页展示失败阶段、每轮首个文本或工具数据的等待时间、非空增量事件数和总耗时。每站最多两次请求，每次输出上限 200 token，使用 `store=false` 和 `reasoning.encrypted_content`。这些结果写入任务历史，单轮能力证据继续用于选路。
 
-代价明确：超出上限的模型会从快照、模型页和路由中消失。模型数不足上限的站点完全不受影响。设 `0` 恢复全量检测。
+新代理轨迹为适用的无状态流式函数请求保存两项计数，用户消息最多计 3 条，函数最多计 4 个。合成场景采用近七天同模型、同工具选择模式下最常见的计数组合。没有可用的结构记录时使用 2 条用户消息和 2 个函数的默认样例。模拟用的消息、函数和工具结果在本地构造。
 
-### 当前快照 vs 历史
+```text
+POST   /api/v1/check/trigger                  全量巡检，?mode=quick 运行快速巡检
+POST   /api/v1/check/trigger/{name}           指定站点的全量巡检
+POST   /api/v1/check/stream-tools            表单字段 model、tool_choice（auto 或 required）、scenario（single 或 roundtrip）
+GET    /checks/{run_id}                       本轮状态与逐站结果
+GET    /checks/latest                         最近一次任务
+DELETE /api/v1/check/runs/{id}               取消任务
+```
 
-这项目明确区分两层数据，不再把“历史记录”和“当前真相”混在一起：
+### 当前快照与检测历史
 
-- `check_results` 是 **追加式历史**，保留每次巡检/手动检查的原始结果
-- `current_results` 是 **当前权威快照**，严格反映**最近一轮**检测结果，是 proxy 和模型页现在依据的唯一真相
+- `check_results` 保存历次巡检和手动检查的逐模型结果。
+- `current_results` 保存最近一次由系统采纳的全量结果，供站点详情、模型页和代理候选使用。快速巡检会写入历史，并可刷新部分能力证据。
 
 几条保证快照“同步”的规则：
 
 - **严格反映本轮**：全量巡检结果原样写入，不跨轮保留。某模型这轮临时失败（503/超时）就如实记为失败，不会用上一轮的旧结论冒充——也就不会出现“同一站点各模型检测时间相差好几天”的现象。
 - **统一检测时间**：一个站本轮所有模型共享同一个 `checked_at`（该站检测完成的时刻），而不是逐模型各记各的。
-- **死站按错误类型处理**：全量巡检时若模型列表拉取失败/为空、或全站鉴权失败（持久性错误），该站快照会被**清空**——立即从模型页首选和代理路由消失，不再拿旧模型冒充可用；连接超时这类**临时**网络错误则保留旧快照（大概率只是一次抖动）。
-- **自动过期**：超过 48h 未成功刷新的快照行会被 `Cleanup`（启动时执行）清除，失败/已禁用站点的旧数据不再堆积。
-- 只有**覆盖了本站全部跟踪模型**的巡检才替换快照；被中断的 run（结果数少于计划数）和 `quick` 模式只写历史，不污染当前路由。
+- **死站按错误类型处理**：全量巡检时若目录明确为空、全站鉴权失败或端点明确不存在（持久性错误），该站快照会被**清空**——立即从模型页首选和代理路由消失，不再拿旧模型冒充可用；连接超时这类**临时**网络错误则保留旧快照（大概率只是一次抖动）。
+- **自动过期**：检测时间超过 48 小时的快照行会在启动时和每日清理时清除。选路也会在读到过期记录时跳过对应候选。
+- **替换条件**：完整覆盖本站本轮计划的全量巡检才替换快照。中断的巡检和快速巡检的逐模型结果保存到历史。
 
-代价：去掉跨轮保留后，8h 巡检若赶上站点瞬时抖动，该模型本轮记失败、路由短暂失去它，下一轮恢复；proxy 运行时的熔断器和实时错误率仍独立兜底实时故障。
+有逐模型结果时，健康分按本轮答对的比例计算。即使站点显示 `down`，符合路由条件的单个模型仍可承接请求。运行时的熔断计数与错误率会随实际请求更新。
 
 ### `/models` 和 `/proxy` 的区别
 
@@ -255,10 +270,10 @@ Healthy → (2次失败) → Suspect → (3次失败) → Open → (60s冷却) �
 
 ### 路由调试
 
-查看某个模型的静态候选分数：
+查看某个模型的静态候选分数。若应用配置了 `admin_password`，在本地调试命令中增加 `-u admin`，由 curl 提示输入管理员密码。
 
 ```bash
-curl http://localhost:8080/api/v1/proxy/stats?debug=gpt-5.4
+curl http://127.0.0.1:8090/api/v1/proxy/stats?debug=gpt-5.4
 ```
 
 这只返回 `static_scores`，不包含请求形状约束，不能直接等同于真实 `/chat/completions` 或 `/responses` 的最终选路。
@@ -266,14 +281,26 @@ curl http://localhost:8080/api/v1/proxy/stats?debug=gpt-5.4
 查看某类请求的真实候选顺序：
 
 ```bash
-curl "http://localhost:8080/api/v1/proxy/stats?debug=gpt-5.4&format=responses&stream=true&tools=true&tool_call=true"
+curl "http://127.0.0.1:8090/api/v1/proxy/stats?debug=gpt-5.4&format=responses&stream=true&tools=true&tool_call=true"
 ```
 
 返回 `request_candidates` 和 `static_scores` 两部分。`request_candidates` 使用和真实 proxy 一致的能力过滤、breaker、错误率惩罚和 match rank；`static_scores` 只是底表快照。编辑站点 Priority 后立即生效，无需等待巡检。
 
-如果你要看 `/responses` 真正会不会优先走某个站，别再只盯着 `static_scores`。那只是底表排序，不是最终选路。
+`POST /api/v1/routing/explain` 支持 JSON 字段 `model`、`endpoint`（`chat` 或 `responses`）、`stream`、`tools`、`tool_required`，用于查看指定请求形状的候选和过滤原因。`/proxy` 页面与 `/api/v1/proxy/traces` 提供真实请求和换站记录。
 
 ## 配置
+
+### 在页面中编辑站点
+
+展开站点详情页的「编辑站点信息」，API Key 和面板令牌会加载到各自的输入框，可以选中复制或改写。页面按需通过管理员认证读取单项凭据，响应禁止缓存。保存时仅提交改过的凭据。更换上游源地址需输入目标站的 API Key。
+
+面板令牌用于查询兼容 new-api/one-api 的 `/api/user/self`，可留空。详情页显示未配置、待查询、上次余额或余额暂不可查。站点的推理请求使用 API Key。若上游返回 403，按原始报错核对账户的模型权限、订阅额度及其支持的客户端。
+
+### 出站代理
+
+部署侧在 `config.toml` 顶层填写可访问的 `outbound_proxy_url`（HTTP 或 HTTPS），例如本机已有 HTTP 代理时的 `http://127.0.0.1:10809`。应用重启后，可在各站「编辑站点信息 → 出站方式」选择「使用代理访问」。默认出站方式为直连，终端的 `HTTP_PROXY`、`HTTPS_PROXY` 环境变量不参与本站选择。
+
+开启出站代理的站点，其目录、巡检、能力、余额及 `/v1` 转发均经指定代理。切换出站方式会使旧配置的路由证据失效，并触发已启用站点的单站全量巡检。出站代理连接失败时，本站尝试会报告连接失败。`[proxy]` 配置的是对下游提供的统一 `/v1` 入口。
 
 ### providers.json
 
@@ -284,13 +311,11 @@ curl "http://localhost:8080/api/v1/proxy/stats?debug=gpt-5.4&format=responses&st
     "base_url": "https://example.com/v1",
     "api_key": "sk-xxx",
     "access_token": "面板令牌（可选，用于余额查询）",
-    "api_format": "chat 或 responses",
-    "client_mode": "generic、codex、claude_code 或 auto",
-    "codex_user_agent": "可选，仅覆盖当前站点的 Codex UA",
-    "codex_originator": "可选，仅覆盖当前站点的 Codex originator",
-    "claude_code_user_agent": "可选，仅覆盖当前站点的 Claude Code UA",
-    "anthropic_version": "可选",
-    "anthropic_beta": "可选，填 none 可禁用",
+    "api_format": "chat",
+    "client_mode": "generic",
+    "use_outbound_proxy": false,
+    "disabled": false,
+    "route_paused": false,
     "priority": 1.5,
     "pinned": true,
     "note": "备注信息"
@@ -298,27 +323,33 @@ curl "http://localhost:8080/api/v1/proxy/stats?debug=gpt-5.4&format=responses&st
 ]
 ```
 
-- `api_format` 省略默认 `chat`（`/v1/chat/completions`）
-- `client_mode` 默认 `generic`；只允许 Codex CLI 的站点选 `codex`，只允许 Claude Code 的站点选 `claude_code`，同一 Key 同时提供 CC/CX 模型时选 `auto`
-- `codex` 模式使用 Responses API 和 Codex CLI 身份；`claude_code` 模式使用 Anthropic Messages API。当前统一 OpenAI proxy 不做 Anthropic 协议转换，因此 Claude Code 模型只参与检测，不进入 `/v1` 路由
-- CLI 身份逻辑位于独立的 `internal/clientprofile` 包。版本化 UA 和 Anthropic headers 都可以按 provider 覆盖；留空使用内置默认值。普通 `generic` provider 不会携带任何 CC/CX 特征头
-- `access_token` 是 new-api 面板登录令牌，用于查询余额
+- `api_format` 可选 `chat`（默认）或 `responses`。普通模式按配置和模型选择探测格式。
+- `client_mode` 可在「高级选项」选择。`generic` 使用 OpenAI 兼容协议，`codex` 使用 Responses，`claude_code` 使用 Anthropic Messages。`auto` 按模型族选择后两种模式。使用 Anthropic Messages 的站点可用于检测和客户端直连。
+- `codex_user_agent`、`codex_originator`、`claude_code_user_agent`、`anthropic_version`、`anthropic_beta` 可按站点覆盖请求头，省略时使用 `internal/clientprofile` 的默认值。`anthropic_beta` 设为 `none` 可关闭该头。
+- `access_token` 可选，`quota_per_usd` 用于将面板 quota 换算为美元，默认 `500000`。
+- `use_outbound_proxy` 默认为 `false`，开启后使用顶层 `outbound_proxy_url`。
+- `disabled` 同时停用巡检和路由，`route_paused` 仅停用路由。两项默认为 `false`。
 - `priority` 路由倍数，默认 1.0，大于 1 则优先路由
 - `name` 不能包含 `< > " ' \ `` 等特殊字符
-- 同一 hostname 的重复条目在加载时合并为一个站（吸收对方缺失的 `access_token` / `last_known_quota`）；去重只发生在内存里，**加载不会改写文件**，落盘只在显式增删改时发生
+- 同域重复条目的账号或身份配置有冲突时加载报错。兼容的重复项可以补全缺失的面板令牌或初始余额。CLI 在服务运行时通过本机管理接口提交修改。
 
 ### config.toml
 
 ```toml
-listen = ":8080"               # 监听地址
+listen = "127.0.0.1:8090"               # 监听地址
 check_interval = "8h"          # 自动巡检间隔
-retention_days = 7             # 历史/事件保留天数（<1 时回退默认值 7；每 24h 定时清理一次）
+watch_models = []               # 人工优先跟踪的模型 ID
+retention_days = 7             # 检测历史保留天数（<1 时回退默认值 7；每 24h 定时清理一次）
 max_concurrency = 16           # 并发检测站点数（<1 时回退默认值 16）
 request_interval = "2s"        # 站内模型间隔
 max_models_per_provider = 40   # 单站单轮最多检测的模型数（0 = 不限制）
-ssl_verify = true              # SSL 证书验证（默认开启；仅在自签证书站点上关闭）
+ssl_verify = true              # 保持证书与主机名校验。私有 CA 用 tls_ca_files 按主机配置
 external_url = ""              # 外网访问地址（Proxy 页面显示用）
-balance_threshold = 5.0        # 余额告警阈值
+# admin_password = ""          # 应用的管理面 Basic Auth 密码，用户名 admin
+# outbound_proxy_url = "http://127.0.0.1:10809" # 为明确启用的站点配置出站代理
+data_dir = "./data"            # SQLite 和自动生成的代理 Key 存放目录
+providers_file = "providers.json"
+balance_threshold = 5.0        # 站点余额标色阈值（美元，设为 0 关闭）
 
 [proxy]
 enabled = false                # 启用智能路由代理
@@ -336,7 +367,8 @@ max_responses_body_bytes = 2097152  # /v1/responses 更严格的上限（默认 
 ```bash
 relay-monitor                    # 启动 Dashboard（默认）
 relay-monitor --all              # CLI 全量测试
-relay-monitor --list             # 列出所有站点的模型
+relay-monitor --list             # 列出已启用站点的模型
+relay-monitor --fingerprint <站名> # 运行可选能力回归并输出结果
 relay-monitor --add              # 交互式添加站点
 relay-monitor --remove           # 交互式删除站点
 relay-monitor "站点名"            # 测试指定站点
@@ -344,7 +376,7 @@ relay-monitor "站点名"            # 测试指定站点
 
 ## 技术栈
 
-- Go 1.26+（单二进制，无外部依赖）
+- `go.mod` 要求 Go 1.26.11 或更新版本，推荐工具链为 Go 1.27.4。构建输出为单个二进制。
 - SQLite（modernc.org/sqlite，纯 Go，无 CGO，FK 约束启用）
 - HTMX + Go templates（无 Node.js 构建）
 - SSE（Server-Sent Events，实时推送，自动重连）
@@ -358,13 +390,13 @@ providers.json                       # 站点配置
 
 internal/
   config/config.go                   # 配置加载
+  clientprofile/                     # 上游客户端模式与协议标头
   provider/                          # 厂商识别、旗舰选择、跳过规则
-  checker/                           # HTTP 客户端、Chat、指纹、能力探测、余额、变更检测
+  checker/                           # HTTP 客户端、Chat、指纹、能力探测、余额
   store/                             # SQLite 存储（含事务性级联删除）
-  scheduler/                         # 自适应定时调度
+  scheduler/                         # 定时巡检调度
   server/                            # HTTP 路由、SSE、页面渲染、CSRF 防护
   proxy/                             # 智能路由、Circuit Breaker、Stats、Failover
-  notifier/                          # 系统通知（平台相关）
 
 web/
   static/{htmx.min.js, style.css}    # 前端资源

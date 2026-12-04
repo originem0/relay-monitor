@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"relay-monitor/internal/provider"
 	"relay-monitor/internal/store"
 )
 
@@ -18,6 +19,8 @@ type FailureClass string
 
 const (
 	FailureNone           FailureClass = ""
+	FailureDownstream     FailureClass = "client_disconnected"
+	FailureIncomplete     FailureClass = "response_incomplete"
 	FailureTimeout        FailureClass = "timeout"
 	FailureUpstream5xx    FailureClass = "upstream_5xx"
 	FailureRateLimit      FailureClass = "rate_limit"
@@ -107,18 +110,19 @@ type CandidateEntry struct {
 
 // Trace is the complete record of one proxy request's journey.
 type Trace struct {
-	ID           string           `json:"id"`
-	ReceivedAt   time.Time        `json:"received_at"`
-	Model        string           `json:"model"`
-	Endpoint     string           `json:"endpoint"`
-	Stream       bool             `json:"stream"`
-	HasTools     bool             `json:"has_tools"`
-	ToolRequired bool             `json:"tool_required"`
-	Candidates   []CandidateEntry `json:"candidates"`
-	Filtered     []FilteredEntry  `json:"filtered"`
-	Attempts     []Attempt        `json:"attempts"`
-	FinalStatus  string           `json:"final_status"`
-	LatencyMs    int64            `json:"latency_ms"`
+	ID           string                      `json:"id"`
+	ReceivedAt   time.Time                   `json:"received_at"`
+	Model        string                      `json:"model"`
+	Endpoint     string                      `json:"endpoint"`
+	Stream       bool                        `json:"stream"`
+	HasTools     bool                        `json:"has_tools"`
+	ToolRequired bool                        `json:"tool_required"`
+	Workload     *provider.ResponsesWorkload `json:"responses_workload,omitempty"`
+	Candidates   []CandidateEntry            `json:"candidates"`
+	Filtered     []FilteredEntry             `json:"filtered"`
+	Attempts     []Attempt                   `json:"attempts"`
+	FinalStatus  string                      `json:"final_status"`
+	LatencyMs    int64                       `json:"latency_ms"`
 }
 
 // TraceSummary is the lightweight version for list views.
@@ -197,6 +201,8 @@ func traceToRow(t *Trace) store.TraceRow {
 
 // TraceStats holds aggregated trace statistics, computed incrementally.
 type TraceStats struct {
+	Dropped      int64 `json:"dropped"`
+	StoreFailed  int64 `json:"store_failed"`
 	Total        int64 `json:"total"`
 	OK           int64 `json:"ok"`
 	Failed       int64 `json:"failed"`
@@ -236,16 +242,20 @@ func (a *traceStatsAccum) snapshot() TraceStats {
 // TraceCollector receives traces via a channel, maintains running stats,
 // and batch-writes to SQLite.
 type TraceCollector struct {
-	ch         chan Trace
-	mu         sync.RWMutex
-	recent     []Trace // ring buffer of capacity recentSize
-	head       int     // index of the next write slot
-	count      int     // number of valid entries, <= recentSize
-	recentSize int
-	stats      traceStatsAccum
-	store      *store.Store // nil = memory only
-	maxKeep    int          // SQLite ring buffer size
-	done       chan struct{}
+	lifecycle   sync.RWMutex
+	stopped     bool
+	dropped     atomic.Int64
+	storeFailed atomic.Int64
+	ch          chan Trace
+	mu          sync.RWMutex
+	recent      []Trace // ring buffer of capacity recentSize
+	head        int     // index of the next write slot
+	count       int     // number of valid entries, <= recentSize
+	recentSize  int
+	stats       traceStatsAccum
+	store       *store.Store // nil = memory only
+	maxKeep     int          // SQLite ring buffer size
+	done        chan struct{}
 }
 
 const (
@@ -281,7 +291,12 @@ func (tc *TraceCollector) Start() {
 
 // Stop drains pending traces and shuts down the collector.
 func (tc *TraceCollector) Stop() {
-	close(tc.ch)
+	tc.lifecycle.Lock()
+	if !tc.stopped {
+		tc.stopped = true
+		close(tc.ch)
+	}
+	tc.lifecycle.Unlock()
 	<-tc.done
 }
 
@@ -299,6 +314,7 @@ func (tc *TraceCollector) run() {
 			return
 		}
 		if err := tc.store.InsertTraces(batch); err != nil {
+			tc.storeFailed.Add(int64(len(batch)))
 			log.Printf("[trace] insert %d traces failed: %v", len(batch), err)
 		}
 		totalInserted += int64(len(batch))
@@ -346,10 +362,16 @@ func (tc *TraceCollector) pushRecent(t Trace) {
 
 // Emit sends a trace to the collector. Non-blocking: drops trace if channel full.
 func (tc *TraceCollector) Emit(t Trace) {
+	tc.lifecycle.RLock()
+	defer tc.lifecycle.RUnlock()
+	if tc.stopped {
+		tc.dropped.Add(1)
+		return
+	}
 	select {
 	case tc.ch <- t:
 	default:
-		// Channel full — drop trace rather than blocking the proxy goroutine
+		tc.dropped.Add(1)
 	}
 }
 
@@ -387,7 +409,10 @@ func (tc *TraceCollector) Get(id string) (Trace, bool) {
 
 // Stats returns aggregated trace statistics (O(1)).
 func (tc *TraceCollector) Stats() TraceStats {
-	return tc.stats.snapshot()
+	stats := tc.stats.snapshot()
+	stats.Dropped = tc.dropped.Load()
+	stats.StoreFailed = tc.storeFailed.Load()
+	return stats
 }
 
 // Store returns the underlying store, or nil if memory-only.

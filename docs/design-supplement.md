@@ -1,6 +1,15 @@
 # Relay Monitor 设计补全
 
-本文档是 `system-redesign.md` 的落地补全。system-redesign 做了精准的诊断和方向设定，但很多地方点到为止。本文档把那些"需要你去补全"的部分展开到可以直接指导实现的程度。
+本文保留[系统重设计](system-redesign.md)的交互、接口和迁移草案。当前可执行接口见 [README](../README.md)与[路由注册](../internal/server/server.go)，数据库迁移以 [store 包](../internal/store)为准。
+
+## 已落地的接口与数据
+
+- `POST /api/v1/providers/{name}/edit` 保存站点配置。展开编辑表单时，管理员通过凭据接口读取单项已保存值。切换出站方式后以新配置运行单站全量巡检。
+- 当前任务使用 `/checks/{run_id}`、`/checks/latest` 与 `DELETE /api/v1/check/runs/{id}`。详情页模型表提供采纳结果的时间和任务链接。
+- `current_results`、`check_results` 和 `capabilities` 分别保存当前模型结果、历次逐模型结果和能力结论。可选与强制工具的单轮探测写入各自的能力记录，工具往返结果写入任务历史。
+- `proxy_traces` 保存候选、失败原因及换站轨迹，`response_owners` 保存 Responses 会话归属。查看请求形状的候选与过滤原因可调用 `POST /api/v1/routing/explain`。
+
+## 原始设计补全
 
 结构：先补交互闭环（用户视角），再补数据模型（实现视角），最后补接口和迁移策略。
 
@@ -602,7 +611,7 @@ CREATE INDEX IF NOT EXISTS idx_traces_status ON proxy_request_traces(final_statu
 -- ==========================================
 CREATE TABLE IF NOT EXISTS proxy_attempts (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    trace_id        TEXT NOT NULL REFERENCES proxy_request_traces(trace_id),
+    trace_id        TEXT NOT NULL REFERENCES proxy_request_traces(trace_id) ON DELETE CASCADE,
     attempt_index   INTEGER NOT NULL,
     provider_id     INTEGER NOT NULL,
     provider_name   TEXT NOT NULL,
@@ -628,8 +637,10 @@ CREATE TABLE IF NOT EXISTS routing_overrides (
     value           TEXT,                   -- pin: provider_id; block: "true"; weight: "1.5"
     reason          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(model, provider_id, override_type)
+    CHECK(provider_id IS NOT NULL)
 );
+CREATE UNIQUE INDEX overrides_model ON routing_overrides(model, provider_id, override_type) WHERE model IS NOT NULL;
+CREATE UNIQUE INDEX overrides_global ON routing_overrides(provider_id, override_type) WHERE model IS NULL;
 ```
 
 ### 3.2 关键 Go 结构体
@@ -802,7 +813,7 @@ system-redesign 列了接口骨架，这里补全请求/响应细节、错误码
 }
 ```
 
-不允许修改 name / base_url / api_key（这些是标识性字段，改了等于换站）。如果需要改这些，删除重建。
+修改凭据保留站点 ID 和检测历史，当前能力与路由证据按新凭据版本重新验证。修改上游源地址须提交目标站的凭据。
 
 ### 4.2 作业系统
 
@@ -965,11 +976,11 @@ data: {"id":1,"severity":"warning","message":"gamma: breaker open on gpt-5.4","p
 **正确做法**：两级记账。
 
 ```
-Level 1: (provider, model)        — 用于 breaker 和粗粒度错误率
+Level 1: (provider, model, endpoint) — 用于端点熔断和错误率
 Level 2: (provider, model, shape) — 用于能力过滤和精细化降级
 ```
 
-Breaker 仍然按 `(provider, model)` 维度。因为一个模型如果连续 3 次失败（不管什么 shape），说明这个 provider 上这个模型本身有问题。
+现有实现按 `(provider, model, endpoint)` 隔离故障。新增更细形状时要以可验证的失败作用域确定降权范围。
 
 Stats 同时记两级。路由解释器展示 Level 2 数据，Dashboard 展示 Level 1 聚合。
 
@@ -1001,7 +1012,7 @@ Stats 同时记两级。路由解释器展示 Level 2 数据，Dashboard 展示 
 - `ALTER TABLE providers ADD COLUMN ...`（5 个新列）
 - `CREATE TABLE job_runs`
 - 迁移 check_runs → job_runs
-- 旧代码继续写 check_runs（双写过渡期），新代码读 job_runs
+- 上线前确定唯一写入者。若引入新表，同一事务内双写，按 ID 和状态对账增量与回填，再切换读取。回滚期间保留旧读路径。
 
 **Step 2：创建 capability_evidence + fingerprint_current**
 - `CREATE TABLE capability_evidence`
@@ -1010,8 +1021,7 @@ Stats 同时记两级。路由解释器展示 Level 2 数据，Dashboard 展示 
 - 旧表保留，查询切到新表
 
 **Step 3：创建 proxy_request_traces + proxy_attempts + routing_overrides**
-- 纯新增表，无迁移
-- proxy.go 开始写入轨迹
+- 当前已有 proxy_traces、批量写入、查询 API 和详情页。先验证具体查询需求。若需要结构化 attempts，按 trace_id 从已有 detail_json 回填并对账，切换前保留旧历史读取。
 
 ### 6.2 代码迁移
 

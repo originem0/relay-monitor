@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"database/sql"
 	"testing"
 	"time"
 
@@ -53,8 +54,8 @@ func TestRebuildFiltersIncorrect(t *testing.T) {
 		{ID: 2, Name: "bad", BaseURL: "https://bad.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "good", APIKey: "k1"},
-		{Name: "bad", APIKey: "k2"},
+		{Name: "good", BaseURL: "https://good.example.com/v1", APIKey: "k1"},
+		{Name: "bad", BaseURL: "https://bad.example.com/v1", APIKey: "k2"},
 	}
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
@@ -79,8 +80,8 @@ func TestRebuildDownProviderIncludedButPenalized(t *testing.T) {
 		{ID: 2, Name: "down", BaseURL: "https://down.example.com/v1", Status: "down", Health: 0, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "up", APIKey: "k1"},
-		{Name: "down", APIKey: "k2"},
+		{Name: "up", BaseURL: "https://up.example.com/v1", APIKey: "k1"},
+		{Name: "down", BaseURL: "https://down.example.com/v1", APIKey: "k2"},
 	}
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
@@ -116,8 +117,8 @@ func TestRebuildFingerprintPenalty(t *testing.T) {
 		{ID: 2, Name: "fake", BaseURL: "https://f.example.com/v1", Status: "ok", Health: 80, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "genuine", APIKey: "k1"},
-		{Name: "fake", APIKey: "k2"},
+		{Name: "genuine", BaseURL: "https://g.example.com/v1", APIKey: "k1"},
+		{Name: "fake", BaseURL: "https://f.example.com/v1", APIKey: "k2"},
 	}
 	fps := map[[2]string]FingerprintScore{
 		{"genuine", "m1"}: {TotalScore: 9, ExpectedMin: 9, Verdict: "GENUINE"},
@@ -159,7 +160,7 @@ func TestSelectFormatFiltering(t *testing.T) {
 		{ID: 1, Name: "chat-only", BaseURL: "https://c.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "chat-only", APIKey: "k1"},
+		{Name: "chat-only", BaseURL: "https://c.example.com/v1", APIKey: "k1"},
 	}
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
@@ -208,12 +209,12 @@ func TestRebuildBreakerOpen(t *testing.T) {
 		{ID: 2, Name: "b", BaseURL: "https://b.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "a", APIKey: "k1"},
-		{Name: "b", APIKey: "k2"},
+		{Name: "a", BaseURL: "https://a.example.com/v1", APIKey: "k1"},
+		{Name: "b", BaseURL: "https://b.example.com/v1", APIKey: "k2"},
 	}
 
 	// Open breaker for provider 1
-	breakers.ForceState(1, "m1", BreakerOpen)
+	breakers.ForceState(routeKey{1, "m1", "chat"}, BreakerOpen)
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
 
@@ -239,19 +240,19 @@ func TestSelectErrorRatePenalty(t *testing.T) {
 		{ID: 2, Name: "flaky", BaseURL: "https://f.example.com/v1", Status: "ok", Health: 90, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "reliable", APIKey: "k1"},
-		{Name: "flaky", APIKey: "k2"},
+		{Name: "reliable", BaseURL: "https://r.example.com/v1", APIKey: "k1"},
+		{Name: "flaky", BaseURL: "https://f.example.com/v1", APIKey: "k2"},
 	}
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
 
 	// Simulate flaky provider having 40% error rate (4 errors / 10 requests)
 	stats := NewStats()
 	for i := 0; i < 10; i++ {
-		stats.Record(2, "m1", 100, i < 4) // first 4 are errors
+		stats.Record(routeKey{2, "m1", "chat"}, 100, i < 4) // first 4 are errors
 	}
 	// reliable has 0 errors
 	for i := 0; i < 10; i++ {
-		stats.Record(1, "m1", 100, false)
+		stats.Record(routeKey{1, "m1", "chat"}, 100, false)
 	}
 
 	candidates := rt.Select("m1", "chat", RequestRequirements{}, stats, nil)
@@ -282,8 +283,8 @@ func TestSelectFiltersResponsesToolCapability(t *testing.T) {
 		{ID: 2, Name: "good-responses", BaseURL: "https://good.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "bad-responses", APIKey: "k1"},
-		{Name: "good-responses", APIKey: "k2"},
+		{Name: "bad-responses", BaseURL: "https://bad.example.com/v1", APIKey: "k1"},
+		{Name: "good-responses", BaseURL: "https://good.example.com/v1", APIKey: "k2"},
 	}
 	trueVal := true
 	falseVal := false
@@ -307,6 +308,7 @@ func TestSelectFiltersResponsesToolCapability(t *testing.T) {
 			},
 		},
 	}
+	stampCapabilities(caps)
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, caps)
 
@@ -415,7 +417,7 @@ func TestSelectAllowsResponsesBasicWithoutToolUseWhenNoToolsRequested(t *testing
 		{ID: 1, Name: "basic-only", BaseURL: "https://basic.example.com/v1", Status: "ok", Health: 100, APIFormat: "responses"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "basic-only", APIKey: "k1"},
+		{Name: "basic-only", BaseURL: "https://basic.example.com/v1", APIKey: "k1"},
 	}
 	trueVal := true
 	falseVal := false
@@ -429,6 +431,7 @@ func TestSelectAllowsResponsesBasicWithoutToolUseWhenNoToolsRequested(t *testing
 			},
 		},
 	}
+	stampCapabilities(caps)
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, caps)
 
@@ -452,8 +455,8 @@ func TestSelectPrefersKnownResponsesSupportOverUnknownFallback(t *testing.T) {
 		{ID: 2, Name: "unknown", BaseURL: "https://unknown.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "known", APIKey: "k1"},
-		{Name: "unknown", APIKey: "k2"},
+		{Name: "known", BaseURL: "https://known.example.com/v1", APIKey: "k1"},
+		{Name: "unknown", BaseURL: "https://unknown.example.com/v1", APIKey: "k2"},
 	}
 	trueVal := true
 	caps := map[int64]map[string]store.CapabilityRow{
@@ -465,6 +468,7 @@ func TestSelectPrefersKnownResponsesSupportOverUnknownFallback(t *testing.T) {
 			},
 		},
 	}
+	stampCapabilities(caps)
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, caps)
 
@@ -488,8 +492,8 @@ func TestDebugSelectionUsesRequestAwareOrdering(t *testing.T) {
 		{ID: 2, Name: "known-good", BaseURL: "https://good.example.com/v1", Status: "ok", Health: 100, APIFormat: "responses"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "fast-but-unknown", APIKey: "k1"},
-		{Name: "known-good", APIKey: "k2"},
+		{Name: "fast-but-unknown", BaseURL: "https://unknown.example.com/v1", APIKey: "k1"},
+		{Name: "known-good", BaseURL: "https://good.example.com/v1", APIKey: "k2"},
 	}
 	trueVal := true
 	caps := map[int64]map[string]store.CapabilityRow{
@@ -499,10 +503,11 @@ func TestDebugSelectionUsesRequestAwareOrdering(t *testing.T) {
 				Model:              "gpt-5.4",
 				ResponsesBasic:     &trueVal,
 				ResponsesToolUse:   &trueVal,
-				ResponsesStreaming: &trueVal,
+				ResponsesStreaming: &trueVal, ResponsesStreamTools: &trueVal,
 			},
 		},
 	}
+	stampCapabilities(caps)
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, caps)
 
@@ -537,11 +542,11 @@ func TestSelectWithExplanation_BreakerFilteredShown(t *testing.T) {
 		{ID: 2, Name: "broken", BaseURL: "https://b.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "healthy", APIKey: "k1"},
-		{Name: "broken", APIKey: "k2"},
+		{Name: "healthy", BaseURL: "https://h.example.com/v1", APIKey: "k1"},
+		{Name: "broken", BaseURL: "https://b.example.com/v1", APIKey: "k2"},
 	}
 
-	breakers.ForceState(2, "m1", BreakerOpen)
+	breakers.ForceState(routeKey{2, "m1", "chat"}, BreakerOpen)
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
 
 	candidates, candidateEntries, filtered, _ := rt.SelectWithExplanation("m1", "chat", RequestRequirements{}, nil, breakers)
@@ -573,8 +578,8 @@ func TestSelectWithExplanation_CapabilityFilteredShown(t *testing.T) {
 		{ID: 2, Name: "no-tools", BaseURL: "https://n.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "has-tools", APIKey: "k1"},
-		{Name: "no-tools", APIKey: "k2"},
+		{Name: "has-tools", BaseURL: "https://h.example.com/v1", APIKey: "k1"},
+		{Name: "no-tools", BaseURL: "https://n.example.com/v1", APIKey: "k2"},
 	}
 	trueVal := true
 	falseVal := false
@@ -582,6 +587,7 @@ func TestSelectWithExplanation_CapabilityFilteredShown(t *testing.T) {
 		1: {"m1": {Streaming: &trueVal, ToolUse: &trueVal}},
 		2: {"m1": {Streaming: &trueVal, ToolUse: &falseVal}},
 	}
+	stampCapabilities(caps)
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, caps)
 
@@ -606,8 +612,8 @@ func TestRebuildExcludesStaleResults(t *testing.T) {
 		{ID: 2, Name: "zombie", BaseURL: "https://z.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "fresh", APIKey: "k1"},
-		{Name: "zombie", APIKey: "k2"},
+		{Name: "fresh", BaseURL: "https://f.example.com/v1", APIKey: "k1"},
+		{Name: "zombie", BaseURL: "https://z.example.com/v1", APIKey: "k2"},
 	}
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
 
@@ -632,14 +638,14 @@ func TestSelectWithExplanation_ForcedProbeWhenAllOpen(t *testing.T) {
 		{ID: 2, Name: "slow", BaseURL: "https://s.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "fast", APIKey: "k1"},
-		{Name: "slow", APIKey: "k2"},
+		{Name: "fast", BaseURL: "https://f.example.com/v1", APIKey: "k1"},
+		{Name: "slow", BaseURL: "https://s.example.com/v1", APIKey: "k2"},
 	}
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
 
 	// Every candidate's breaker is open → no normal candidate survives.
-	breakers.ForceState(1, "m1", BreakerOpen)
-	breakers.ForceState(2, "m1", BreakerOpen)
+	breakers.ForceState(routeKey{1, "m1", "chat"}, BreakerOpen)
+	breakers.ForceState(routeKey{2, "m1", "chat"}, BreakerOpen)
 
 	candidates, _, filtered, forcedProbe := rt.SelectWithExplanation("m1", "chat", RequestRequirements{}, nil, breakers)
 	if !forcedProbe {
@@ -669,9 +675,9 @@ func TestRoutePausedExcludedFromRouting(t *testing.T) {
 		{ID: 3, Name: "disabled", BaseURL: "https://d.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "active", APIKey: "k1"},
-		{Name: "paused", APIKey: "k2", RoutePaused: true},
-		{Name: "disabled", APIKey: "k3", Disabled: true},
+		{Name: "active", BaseURL: "https://a.example.com/v1", APIKey: "k1"},
+		{Name: "paused", BaseURL: "https://p.example.com/v1", APIKey: "k2", RoutePaused: true},
+		{Name: "disabled", BaseURL: "https://d.example.com/v1", APIKey: "k3", Disabled: true},
 	}
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
 
@@ -691,7 +697,7 @@ func TestCLIAutoRoutingKeepsCodexAndExcludesClaude(t *testing.T) {
 		{ProviderID: 1, ProviderName: "cli", Model: "sonnet5", Vendor: "Claude", Status: "ok", Correct: true, LatencyMs: 100},
 	}
 	dbProviders := []store.ProviderRow{{ID: 1, Name: "cli", BaseURL: "https://cli.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"}}
-	memProviders := []provider.Provider{{Name: "cli", APIKey: "k", ClientMode: provider.ClientModeAuto}}
+	memProviders := []provider.Provider{{Name: "cli", BaseURL: "https://cli.example.com/v1", APIKey: "k", ClientMode: provider.ClientModeAuto}}
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
 	codex := rt.Select("gpt-5.6-sol", "responses", RequestRequirements{}, nil, nil)
@@ -729,7 +735,7 @@ func TestScoreBreakdownPopulated(t *testing.T) {
 	}
 
 	// Verify base score is correctly computed: 0.4*latency + 0.3*health + 0.3*fp
-	expected := 0.4*bd.LatencyScore + 0.3*bd.HealthScore + 0.3*bd.FingerprintScore
+	expected := (0.4*bd.LatencyScore + 0.3*bd.HealthScore) / 0.7
 	if abs(bd.BaseScore-expected) > 0.001 {
 		t.Errorf("base score %.3f doesn't match formula (expected %.3f)", bd.BaseScore, expected)
 	}
@@ -740,4 +746,17 @@ func abs(f float64) float64 {
 		return -f
 	}
 	return f
+}
+
+func stampCapabilities(caps map[int64]map[string]store.CapabilityRow) {
+	now := sql.NullTime{Time: time.Now(), Valid: true}
+	for _, models := range caps {
+		for model, c := range models {
+			c.ResponsesStreamToolsAt = now
+			c.ResponsesOptionalToolsAt = now
+			c.ChatTestedAt = now
+			c.ResponsesTestedAt = now
+			models[model] = c
+		}
+	}
 }

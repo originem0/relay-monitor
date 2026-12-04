@@ -12,7 +12,7 @@
     </div>
     <button class="btn btn-sm"
             id="btn-test-provider"
-            hx-post="/api/v1/check/trigger/{{.Provider.Name}}"
+            hx-post="/api/v1/check/trigger/{{pathSegment .Provider.Name}}"
             hx-target="#check-feedback"
             hx-swap="innerHTML"
             hx-disabled-elt="this"
@@ -21,24 +21,24 @@
     </button>
     <span id="check-spinner" class="htmx-indicator" style="font-size:0.85rem;color:var(--accent)">测试中...</span>
     <button class="btn btn-sm"
-            hx-post="/api/v1/providers/{{.Provider.Name}}/pin"
+            hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/pin"
             hx-swap="none">
         {{if .Provider.Pinned}}取消置顶{{else}}置顶{{end}}
     </button>
     <button class="btn btn-sm {{if .Provider.RoutePaused}}btn-primary{{else}}btn-danger{{end}}"
-            hx-post="/api/v1/providers/{{.Provider.Name}}/pause"
+            hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/pause"
             hx-swap="none"
             {{if not .Provider.RoutePaused}}hx-confirm="停用路由后代理不再把流量发给该站点，但巡检仍会继续监控其恢复。确认？"{{end}}>
         {{if .Provider.RoutePaused}}恢复路由{{else}}停用路由{{end}}
     </button>
     <button class="btn btn-sm {{if .Provider.Disabled}}btn-primary{{else}}btn-danger{{end}}"
-            hx-post="/api/v1/providers/{{.Provider.Name}}/disable"
+            hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/disable"
             hx-swap="none"
             {{if not .Provider.Disabled}}hx-confirm="禁用检测会同时停止巡检和代理路由（完全停用）。确认？"{{end}}>
         {{if .Provider.Disabled}}启用检测{{else}}禁用检测{{end}}
     </button>
     <button class="btn btn-sm btn-danger"
-            hx-delete="/api/v1/providers/{{.Provider.Name}}"
+            hx-delete="/api/v1/providers/{{pathSegment .Provider.Name}}"
             hx-confirm="确认删除 {{.Provider.Name}}?"
             hx-target="body"
             hx-swap="innerHTML">
@@ -52,17 +52,17 @@
 <!-- 备注 -->
 <div style="margin-bottom:16px;display:flex;align-items:center;gap:8px">
     <form style="display:flex;gap:8px;align-items:center;flex:1;max-width:500px"
-          hx-post="/api/v1/providers/{{.Provider.Name}}/note" hx-swap="none">
+          hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/note" hx-swap="none">
         <input type="text" name="note" value="{{.Provider.Note}}" placeholder="添加备注..." style="flex:1;padding:4px 8px;background:var(--bg-input);border:1px solid var(--border);border-radius:4px;color:var(--text);font-size:0.85rem">
         <button type="submit" class="btn btn-sm">保存备注</button>
     </form>
 </div>
 
 <!-- 编辑站点 -->
-<details style="margin-bottom:16px">
+<details id="provider-editor" data-credentials-url="/api/v1/providers/{{pathSegment .Provider.Name}}/credentials/" style="margin-bottom:16px">
     <summary class="text-dim" style="cursor:pointer;font-size:0.85rem">编辑站点信息</summary>
     <form class="provider-form" style="margin-top:8px"
-          hx-post="/api/v1/providers/{{.Provider.Name}}/edit" hx-swap="none">
+          method="post" action="/api/v1/providers/{{pathSegment .Provider.Name}}/edit" hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/edit" hx-swap="none">
         <div class="form-group">
             <label>站名</label>
             <input type="text" name="name" value="{{.Provider.Name}}">
@@ -72,36 +72,55 @@
             <input type="text" name="base_url" value="{{.Provider.URL}}">
         </div>
         <div class="form-group">
-            <label>API Key</label>
-            <input type="text" name="api_key" value="{{.Provider.APIKey}}">
-        </div>
-        <div class="form-group">
-            <label>面板令牌 (余额查询)</label>
-            <input type="text" name="access_token" value="{{.Provider.AccessToken}}">
-        </div>
-        <div class="form-group">
-            <label>API 格式</label>
-            <select name="api_format">
-                <option value="chat" {{if ne .Provider.APIFormat "responses"}}selected{{end}}>Chat Completions</option>
-                <option value="responses" {{if eq .Provider.APIFormat "responses"}}selected{{end}}>Responses API</option>
+            <label for="provider-egress">出站方式</label>
+            <select id="provider-egress" name="use_outbound_proxy">
+                <option value="0" {{if not .Provider.UseOutboundProxy}}selected{{end}}>直连</option>
+                <option value="1" {{if .Provider.UseOutboundProxy}}selected{{else if not .Provider.OutboundProxyAvailable}}disabled{{end}}>使用代理访问</option>
             </select>
+            {{if not .Provider.OutboundProxyAvailable}}<span class="text-dim">服务端尚未配置出站代理</span>{{end}}
         </div>
         <div class="form-group">
-            <label>客户端模式</label>
-            <select name="client_mode">
-                <option value="generic" {{if eq .Provider.ClientMode "generic"}}selected{{end}}>普通 OpenAI 兼容</option>
-                <option value="codex" {{if eq .Provider.ClientMode "codex"}}selected{{end}}>Codex CLI</option>
-                <option value="claude_code" {{if eq .Provider.ClientMode "claude_code"}}selected{{end}}>Claude Code</option>
-                <option value="auto" {{if eq .Provider.ClientMode "auto"}}selected{{end}}>CC/CX 自动（按模型切换协议）</option>
-            </select>
+            <label for="provider-api-key">API Key</label>
+            <input id="provider-api-key" type="text" name="api_key" {{if .Provider.HasAPIKey}}data-saved-credential{{end}} autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="留空保留现有密钥">
+            {{if .Provider.HasAPIKey}}<span class="text-err" data-credential-feedback role="status"></span>{{end}}
         </div>
-        <details style="margin-bottom:12px">
-            <summary class="text-dim" style="cursor:pointer;font-size:0.82rem">CLI 身份覆盖</summary>
-            <div class="form-group" style="margin-top:8px"><label>Codex User-Agent</label><input type="text" name="codex_user_agent" value="{{.Provider.CodexUA}}" placeholder="留空使用内置默认值"></div>
-            <div class="form-group"><label>Codex Originator</label><input type="text" name="codex_originator" value="{{.Provider.CodexOriginator}}" placeholder="留空使用内置默认值"></div>
-            <div class="form-group"><label>Claude Code User-Agent</label><input type="text" name="claude_code_user_agent" value="{{.Provider.ClaudeCodeUA}}" placeholder="留空使用内置默认值"></div>
-            <div class="form-group"><label>Anthropic Version</label><input type="text" name="anthropic_version" value="{{.Provider.AnthropicVersion}}" placeholder="留空使用内置默认值"></div>
-            <div class="form-group"><label>Anthropic Beta</label><input type="text" name="anthropic_beta" value="{{.Provider.AnthropicBeta}}" placeholder="留空使用内置默认值"></div>
+        <div class="form-group">
+            <label for="provider-access-token">面板令牌（可选）</label>
+            <input id="provider-access-token" type="text" name="access_token" {{if .Provider.HasAccessToken}}data-saved-credential{{end}} autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="{{if .Provider.HasAccessToken}}留空保留现有令牌{{else}}未配置{{end}}">
+            {{if .Provider.HasAccessToken}}
+            <span class="text-err" data-credential-feedback role="status"></span>
+            {{if .Provider.BalanceError}}<span class="text-warn" title="{{.Provider.BalanceError}}">余额暂不可查</span>
+            {{else if .Provider.Balance}}<span class="text-dim">上次余额 {{.Provider.Balance}}</span>
+            {{else}}<span class="text-dim">余额待查询</span>{{end}}
+            <label><input type="checkbox" name="clear_access_token" value="1"> 移除已保存的令牌</label>
+            {{end}}
+        </div>
+        <details class="provider-advanced">
+            <summary class="text-dim">高级选项</summary>
+            <div class="form-group">
+                <label for="provider-api-format">普通模式的 API 格式</label>
+                <select id="provider-api-format" name="api_format">
+                    <option value="chat" {{if ne .Provider.APIFormat "responses"}}selected{{end}}>Chat Completions</option>
+                    <option value="responses" {{if eq .Provider.APIFormat "responses"}}selected{{end}}>Responses API</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="provider-client-mode">客户端模式</label>
+                <select id="provider-client-mode" name="client_mode">
+                    <option value="generic" {{if eq .Provider.ClientMode "generic"}}selected{{end}}>普通 OpenAI 兼容</option>
+                    <option value="codex" {{if eq .Provider.ClientMode "codex"}}selected{{end}}>Codex CLI（Responses）</option>
+                    <option value="claude_code" {{if eq .Provider.ClientMode "claude_code"}}selected{{end}}>Claude Code（Anthropic Messages）</option>
+                    <option value="auto" {{if eq .Provider.ClientMode "auto"}}selected{{end}}>自动（按模型选择协议）</option>
+                </select>
+            </div>
+            <details class="provider-advanced">
+                <summary class="text-dim">CLI 身份覆盖</summary>
+                <div class="form-group"><label>Codex User-Agent</label><input type="text" name="codex_user_agent" value="{{.Provider.CodexUA}}" placeholder="留空使用内置默认值"></div>
+                <div class="form-group"><label>Codex Originator</label><input type="text" name="codex_originator" value="{{.Provider.CodexOriginator}}" placeholder="留空使用内置默认值"></div>
+                <div class="form-group"><label>Claude Code User-Agent</label><input type="text" name="claude_code_user_agent" value="{{.Provider.ClaudeCodeUA}}" placeholder="留空使用内置默认值"></div>
+                <div class="form-group"><label>Anthropic Version</label><input type="text" name="anthropic_version" value="{{.Provider.AnthropicVersion}}" placeholder="留空使用内置默认值"></div>
+                <div class="form-group"><label>Anthropic Beta</label><input type="text" name="anthropic_beta" value="{{.Provider.AnthropicBeta}}" placeholder="留空使用内置默认值"></div>
+            </details>
         </details>
         <div class="form-group">
             <label>备注</label>
@@ -115,6 +134,9 @@
     </form>
 </details>
 
+{{if .Provider.ResultsRunID}}
+<p class="text-dim mb-2">模型表更新于 {{.Provider.ResultsAt.Local.Format "01-02 15:04:05"}} · <a href="/checks/{{.Provider.ResultsRunID}}">查看本轮检测</a></p>
+{{end}}
 <div class="table-wrap">
     <table>
         <thead>
@@ -143,4 +165,59 @@
         </tbody>
     </table>
 </div>
+<script>
+(() => {
+    const editor = document.getElementById('provider-editor');
+    editor.querySelectorAll('[data-saved-credential]').forEach((input) => {
+        const name = input.name;
+        const feedback = input.parentElement.querySelector('[data-credential-feedback]');
+        let saved;
+        let pending;
+
+        function clearSavedValue() {
+            pending?.abort();
+            if (input.value === saved) input.value = '';
+            saved = undefined;
+            input.name = name;
+            feedback.textContent = '';
+        }
+
+        async function loadSavedValue() {
+            if (!editor.open || input.value !== '') return;
+            const request = new AbortController();
+            pending?.abort();
+            pending = request;
+            try {
+                const response = await fetch(editor.dataset.credentialsUrl + name, {
+                    method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: request.signal
+                });
+                if (!response.ok) throw new Error('凭据读取失败');
+                const value = await response.text();
+                if (request.signal.aborted || !editor.open || input.value !== '') return;
+                saved = value;
+                input.value = value;
+                // The saved key is display-only until edited, so a Base URL change
+                // still requires supplying the destination's key explicitly.
+                input.name = '';
+            } catch {
+                if (!request.signal.aborted) feedback.textContent = '凭据读取失败';
+            } finally {
+                if (pending === request) pending = undefined;
+            }
+        }
+
+        input.addEventListener('input', () => {
+            pending?.abort();
+            input.name = input.value === saved ? '' : name;
+            feedback.textContent = '';
+        });
+        editor.addEventListener('toggle', () => {
+            if (editor.open) loadSavedValue();
+            else clearSavedValue();
+        });
+        window.addEventListener('pagehide', clearSavedValue);
+        window.addEventListener('pageshow', loadSavedValue);
+    });
+})();
+</script>
 {{end}}

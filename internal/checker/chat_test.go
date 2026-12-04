@@ -117,7 +117,7 @@ func TestAnthropicCapabilityProbesUseMessagesProtocol(t *testing.T) {
 		}
 		if stream, _ := body["stream"].(bool); stream {
 			w.Header().Set("Content-Type", "text/event-stream")
-			w.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\"}\n\n"))
+			w.Write([]byte("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

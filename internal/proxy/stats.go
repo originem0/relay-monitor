@@ -2,127 +2,97 @@ package proxy
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-type statsKey struct {
+// Model and endpoint failures are independent; a missing Responses endpoint
+// must not suppress a working Chat route at the same station.
+type routeKey struct {
 	ProviderID int64
 	Model      string
+	Endpoint   string
 }
 
-type statsValue struct {
-	mu           sync.Mutex // guards window reset; atomics used for reads outside reset
-	Requests     atomic.Int64
-	Errors       atomic.Int64
-	TotalLatency atomic.Int64 // milliseconds
-	windowStart  atomic.Int64 // unix seconds
+type statsBucket struct {
+	minute                    int64
+	requests, errors, latency int64
 }
 
-const statsWindowDuration = 10 * time.Minute
+const windowMinutes = 10
 
-// StatsSnapshot is a point-in-time copy of counters for a (provider, model) pair.
 type StatsSnapshot struct {
-	ProviderID   int64
-	Model        string
-	Requests     int64
-	Errors       int64
-	AvgLatencyMs int64
+	ProviderID                     int64
+	Model, Endpoint                string
+	Requests, Errors, AvgLatencyMs int64
 }
-
-func (s *Stats) snapshot(providerID int64, model string) (StatsSnapshot, bool) {
-	s.mu.RLock()
-	v, ok := s.counters[statsKey{ProviderID: providerID, Model: model}]
-	s.mu.RUnlock()
-	if !ok {
-		return StatsSnapshot{}, false
-	}
-
-	reqs := v.Requests.Load()
-	snap := StatsSnapshot{
-		ProviderID: providerID,
-		Model:      model,
-		Requests:   reqs,
-		Errors:     v.Errors.Load(),
-	}
-	if reqs > 0 {
-		snap.AvgLatencyMs = v.TotalLatency.Load() / reqs
-	}
-	return snap, true
-}
-
-// Stats tracks per-(provider, model) proxy request counters in memory.
 type Stats struct {
-	mu       sync.RWMutex
-	counters map[statsKey]*statsValue
+	mu       sync.Mutex
+	counters map[routeKey]*[windowMinutes]statsBucket
+	now      func() time.Time
 }
 
 func NewStats() *Stats {
-	return &Stats{
-		counters: make(map[statsKey]*statsValue),
-	}
+	return &Stats{counters: make(map[routeKey]*[windowMinutes]statsBucket), now: time.Now}
 }
 
-func (s *Stats) get(providerID int64, model string) *statsValue {
-	k := statsKey{providerID, model}
-	s.mu.RLock()
-	v, ok := s.counters[k]
-	s.mu.RUnlock()
-	if ok {
-		return v
-	}
-
+func (s *Stats) Record(key routeKey, latency int64, failed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if v, ok := s.counters[k]; ok {
-		return v
+	minute := s.now().Unix() / 60
+	slots := s.counters[key]
+	if slots == nil {
+		slots = new([windowMinutes]statsBucket)
+		s.counters[key] = slots
 	}
-	v = &statsValue{}
-	v.windowStart.Store(time.Now().Unix())
-	s.counters[k] = v
-	return v
+	b := &slots[minute%windowMinutes]
+	if b.minute != minute {
+		*b = statsBucket{minute: minute}
+	}
+	b.requests++
+	b.latency += latency
+	if failed {
+		b.errors++
+	}
 }
 
-// Record logs a proxy request outcome.
-func (s *Stats) Record(providerID int64, model string, latencyMs int64, isError bool) {
-	v := s.get(providerID, model)
-
-	// Reset window under lock to avoid the CAS-then-Store(0) race where a
-	// concurrent Add(1) lands between CompareAndSwap and Store(0) and gets wiped.
-	v.mu.Lock()
-	if time.Since(time.Unix(v.windowStart.Load(), 0)) > statsWindowDuration {
-		v.Requests.Store(0)
-		v.Errors.Store(0)
-		v.TotalLatency.Store(0)
-		v.windowStart.Store(time.Now().Unix())
+func (s *Stats) snapshotLocked(key routeKey, minute int64) (StatsSnapshot, bool) {
+	r := StatsSnapshot{ProviderID: key.ProviderID, Model: key.Model, Endpoint: key.Endpoint}
+	slots := s.counters[key]
+	if slots == nil {
+		return r, false
 	}
-	v.Requests.Add(1)
-	v.TotalLatency.Add(latencyMs)
-	if isError {
-		v.Errors.Add(1)
-	}
-	v.mu.Unlock()
-}
-
-// Snapshot returns a copy of all current counters.
-func (s *Stats) Snapshot() []StatsSnapshot {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	out := make([]StatsSnapshot, 0, len(s.counters))
-	for k, v := range s.counters {
-		reqs := v.Requests.Load()
-		avgLatency := int64(0)
-		if reqs > 0 {
-			avgLatency = v.TotalLatency.Load() / reqs
+	var latency int64
+	for _, b := range slots {
+		if b.minute <= minute-windowMinutes || b.minute > minute {
+			continue
 		}
-		out = append(out, StatsSnapshot{
-			ProviderID:   k.ProviderID,
-			Model:        k.Model,
-			Requests:     reqs,
-			Errors:       v.Errors.Load(),
-			AvgLatencyMs: avgLatency,
-		})
+		r.Requests += b.requests
+		r.Errors += b.errors
+		latency += b.latency
+	}
+	if r.Requests == 0 {
+		delete(s.counters, key)
+		return r, false
+	}
+	r.AvgLatencyMs = latency / r.Requests
+	return r, true
+}
+
+func (s *Stats) snapshot(key routeKey) (StatsSnapshot, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotLocked(key, s.now().Unix()/60)
+}
+
+func (s *Stats) Snapshot() []StatsSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	minute := s.now().Unix() / 60
+	out := make([]StatsSnapshot, 0, len(s.counters))
+	for k := range s.counters {
+		if r, ok := s.snapshotLocked(k, minute); ok {
+			out = append(out, r)
+		}
 	}
 	return out
 }

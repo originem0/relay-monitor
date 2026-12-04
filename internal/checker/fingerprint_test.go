@@ -82,13 +82,13 @@ func TestComputeScoresExcludesNetworkErrors(t *testing.T) {
 
 func TestDetermineVerdict(t *testing.T) {
 	tests := []struct {
-		name         string
-		totalScore   int
-		expectedMin  int
-		gateFailed   bool
-		networkErrs  int
-		selfID       string
-		wantVerdict  string
+		name        string
+		totalScore  int
+		expectedMin int
+		gateFailed  bool
+		networkErrs int
+		selfID      string
+		wantVerdict string
 	}{
 		{"genuine", 9, 9, false, 0, "MATCH", "GENUINE"},
 		{"genuine above min", 10, 7, false, 0, "MATCH", "GENUINE"},
@@ -131,7 +131,7 @@ func TestJudgeSelfID(t *testing.T) {
 		{"claude-sonnet-4", "I'm Claude, made by Anthropic.", "MATCH"},
 		{"claude-sonnet-4", "I am GPT-4 by OpenAI.", "MISMATCH"},
 		{"deepseek-v3", "I am DeepSeek-V3.", "MATCH"},
-		{"gpt-5.2", "I am an AI assistant.", "MISMATCH"}, // model contains "gpt" but answer has no gpt/openai
+		{"gpt-5.2", "I am an AI assistant.", "UNCLEAR"}, // model contains "gpt" but answer has no gpt/openai
 		{"some-unknown-model", "I am an AI.", "UNCLEAR"},
 	}
 

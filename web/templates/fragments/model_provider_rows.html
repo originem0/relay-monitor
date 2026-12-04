@@ -18,7 +18,7 @@
     <td>{{.ProviderName}}</td>
     <td>{{if .LatencyMs}}{{printf "%.1f" (divf .LatencyMs 1000.0)}}s{{else}}-{{end}}</td>
     <td>{{if .Correct}}<span class="text-ok">&#10003;</span>{{else}}<span class="text-err">&#10007;</span>{{end}}</td>
-    <td>{{if .Verdict}}<span class="verdict-{{.VerdictClass}}">{{.Verdict}}</span> <span class="text-dim">({{.FPScore}}/10)</span>{{else if eq .FPState "sampled"}}<span class="text-dim" title="该站点做过指纹，但当前模型没进入本轮前 3 指纹目标">未抽样</span>{{else}}<span class="text-dim">未运行</span>{{end}}</td>
+    <td>{{if .Verdict}}<span class="verdict-{{.VerdictClass}}">{{assessment .Verdict}}</span> <span class="text-dim">({{.FPScore}}/10)</span>{{else if eq .FPState "sampled"}}<span class="text-dim" title="该站点做过指纹，但当前模型没进入本轮前 3 指纹目标">未抽样</span>{{else}}<span class="text-dim">未运行</span>{{end}}</td>
     <td>{{if eq .ToolUse "true"}}<span class="text-ok">&#10003;</span>{{else if eq .ToolUse "false"}}<span class="text-err">&#10007;</span>{{else}}<span class="text-dim">?</span>{{end}}</td>
     <td>{{if eq .Streaming "true"}}<span class="text-ok">&#10003;</span>{{else if eq .Streaming "false"}}<span class="text-err">&#10007;</span>{{else}}<span class="text-dim">?</span>{{end}}</td>
     <td title="{{.ErrorMsg}}"><span class="text-dim{{if isStale .CheckedAt}} text-err{{end}}">{{relTime .CheckedAt}}{{if isStale .CheckedAt}} &#9888;{{end}}</span></td>

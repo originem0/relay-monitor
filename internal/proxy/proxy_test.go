@@ -72,7 +72,7 @@ func TestValidateResponsesPayloadAcceptsRequiredToolCall(t *testing.T) {
 		"output": [
 			{
 				"type": "function_call",
-				"name": "get_weather"
+				"name": "get_weather", "call_id":"c1", "arguments":"{}"
 			}
 		]
 	}`)
@@ -293,10 +293,11 @@ func TestProxyRequestSkipsHalfOpenProviderWithProbeInProgress(t *testing.T) {
 			},
 		},
 	}
+	stampCapabilities(caps)
 	p.RebuildTable(results, dbProviders, memProviders, nil, caps)
 
-	p.breakers.ForceState(1, "gpt-5.4", BreakerHalfOpen)
-	if !p.breakers.AcquireProbe(1, "gpt-5.4") {
+	p.breakers.ForceState(routeKey{1, "gpt-5.4", "responses"}, BreakerHalfOpen)
+	if !p.breakers.AcquireProbe(routeKey{1, "gpt-5.4", "responses"}) {
 		t.Fatal("expected to acquire the half-open probe slot for setup")
 	}
 
@@ -327,7 +328,7 @@ func TestProxyRequestRejectsRequestBodyOverHardLimit(t *testing.T) {
 	}
 	p := New(cfg, &http.Client{Timeout: time.Second}, nil)
 	t.Cleanup(func() { p.Traces().Stop() })
-	p.SetWarming(false)
+	p.warming.Store(false)
 
 	req := httptest.NewRequest(
 		http.MethodPost,
@@ -357,7 +358,7 @@ func TestProxyRequestRejectsResponsesBodyOverResponsesBudget(t *testing.T) {
 	}
 	p := New(cfg, &http.Client{Timeout: time.Second}, nil)
 	t.Cleanup(func() { p.Traces().Stop() })
-	p.SetWarming(false)
+	p.warming.Store(false)
 
 	req := httptest.NewRequest(
 		http.MethodPost,
@@ -442,6 +443,7 @@ func TestProxyRequestRetriesNextProviderOnUpstream413(t *testing.T) {
 			},
 		},
 	}
+	stampCapabilities(caps)
 	p.RebuildTable(results, dbProviders, memProviders, nil, caps)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"hello"}`))
@@ -622,7 +624,7 @@ func TestPersistentAuthFailureTripsBreaker(t *testing.T) {
 		}
 	}
 
-	if state := p.Breakers().GetState(1, "gpt-5.4"); state != BreakerOpen {
+	if state := p.Breakers().GetState(routeKey{1, "gpt-5.4", "chat"}); state != BreakerOpen {
 		t.Fatalf("breaker state after 3 auth failures = %s, want open", state)
 	}
 }

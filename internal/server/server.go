@@ -5,18 +5,21 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"html/template"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"relay-monitor/internal/checker"
 	"relay-monitor/internal/config"
-	"relay-monitor/internal/notifier"
 	"relay-monitor/internal/provider"
 	"relay-monitor/internal/proxy"
 	"relay-monitor/internal/scheduler"
@@ -24,48 +27,71 @@ import (
 	"relay-monitor/web"
 )
 
-func csrfHandler(h http.Handler) http.Handler {
+func adminHandler(cfg *config.AppConfig, mux http.Handler) http.Handler {
+	protected := http.NewCrossOriginProtection().Handler(mux)
+	external, _ := url.Parse(cfg.ExternalURL)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
-			check := r.Header.Get("Origin")
-			if check == "" {
-				check = r.Header.Get("Referer")
+		if cfg.AdminPassword != "" {
+			user, password, ok := r.BasicAuth()
+			if !ok || user != "admin" || subtle.ConstantTimeCompare([]byte(password), []byte(cfg.AdminPassword)) != 1 {
+				w.Header().Set("WWW-Authenticate", `Basic realm="Relay Monitor", charset="UTF-8"`)
+				http.Error(w, "administrator authentication required", http.StatusUnauthorized)
+				return
 			}
-			if check != "" {
-				checkHost := check
-				if i := strings.Index(check, "://"); i >= 0 {
-					checkHost = check[i+3:]
-				}
-				if j := strings.Index(checkHost, "/"); j >= 0 {
-					checkHost = checkHost[:j]
-				}
-				if checkHost != r.Host {
-					http.Error(w, "CSRF check failed", http.StatusForbidden)
-					return
-				}
+		} else {
+			// A loopback reverse proxy supplies its own authentication. Check both
+			// peer and Host so browsers cannot reach the local UI via arbitrary DNS names.
+			peer, _, err := net.SplitHostPort(r.RemoteAddr)
+			host := (&url.URL{Host: r.Host}).Hostname()
+			localHost := strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+			configuredHost := external != nil && external.Host != "" && strings.EqualFold(r.Host, external.Host)
+			if err != nil || !net.ParseIP(peer).IsLoopback() || (!localHost && !configuredHost) {
+				http.Error(w, "administrator access denied", http.StatusForbidden)
+				return
 			}
 		}
-		h.ServeHTTP(w, r)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
+		if r.Method != "GET" && r.Method != "HEAD" && r.Header.Get("Origin") == "" && r.Referer() != "" {
+			ref, err := url.Parse(r.Referer())
+			if err != nil || !strings.EqualFold(ref.Host, r.Host) {
+				http.Error(w, "cross-origin request", 403)
+				return
+			}
+		}
+		protected.ServeHTTP(w, r)
 	})
 }
 
 // Server is the HTTP dashboard server.
-type Server struct {
-	cfg       *config.AppConfig
-	store     *store.Store
-	engine    *checker.Engine
-	providers []provider.Provider
-	tmpls     map[string]*template.Template
-	httpSrv   *http.Server
-	sseHub    *SSEHub
-	sched     *scheduler.Scheduler
-	notifier  *notifier.Notifier
-	proxy     *proxy.Proxy
+type providerCheck struct {
+	key    string
+	cancel context.CancelFunc
+}
 
-	mu             sync.Mutex
-	proxyRebuildMu sync.Mutex
-	isChecking     bool
-	lastCheck      time.Time
+type Server struct {
+	activeProviders map[string]providerCheck
+	cfg             *config.AppConfig
+	store           *store.Store
+	engine          *checker.Engine
+	providers       []provider.Provider
+	tmpls           map[string]*template.Template
+	httpSrv         *http.Server
+	sseHub          *SSEHub
+	sched           *scheduler.Scheduler
+	proxy           *proxy.Proxy
+
+	mu          sync.Mutex
+	isChecking  bool
+	lastCheck   time.Time
+	runID       string
+	cancelRun   context.CancelFunc
+	jobDone     chan struct{}
+	workCtx     context.Context
+	cancelWork  context.CancelFunc
+	jobs        sync.WaitGroup
+	filePresent bool
 }
 
 // ProviderCard is the view model for a dashboard card.
@@ -79,7 +105,10 @@ type ProviderCard struct {
 	AvgLatencyMs   float64
 	Health         int
 	Balance        *float64
+	LowBalance     bool
 	HasAccessToken bool
+	BalanceError   string
+	BalanceUpdated time.Time
 	Pinned         bool
 	Note           string
 	ErrorMsg       string
@@ -131,16 +160,6 @@ func (c ProviderCard) CheckedWarn() bool {
 	return time.Since(c.CheckedAt) > 48*time.Hour
 }
 
-// EventItem is the view model for an event in the list.
-type EventItem struct {
-	Type      string
-	Provider  string
-	Model     string
-	Message   string
-	CreatedAt string
-	Read      bool
-}
-
 // ModelRow is the view model for a model in the provider detail table.
 type ModelRow struct {
 	Model     string
@@ -162,6 +181,8 @@ type ModelGroup struct {
 	BestLatencyMs  int64
 	BestFPScore    int
 	CCCompat       bool
+	HasFingerprint bool
+	MeetsBaseline  bool
 }
 
 // ModelProviderRow is one provider's data for a specific model.
@@ -183,36 +204,44 @@ type ModelProviderRow struct {
 	CheckedAt    time.Time
 }
 
+type providerDetail struct {
+	Name                   string
+	Status                 string
+	Health                 int
+	URL                    string
+	Pinned                 bool
+	Note                   string
+	HasAPIKey              bool
+	HasAccessToken         bool
+	Balance                string
+	BalanceError           string
+	APIFormat              string
+	ClientMode             string
+	CodexUA                string
+	CodexOriginator        string
+	ClaudeCodeUA           string
+	AnthropicVersion       string
+	AnthropicBeta          string
+	Priority               float64
+	Disabled               bool
+	RoutePaused            bool
+	UseOutboundProxy       bool
+	OutboundProxyAvailable bool
+	ResultsRunID           string
+	ResultsAt              time.Time
+}
+
 type pageData struct {
+	Run           *store.CheckRun
+	RunResults    []store.CheckResultRow
 	Title         string
-	UnreadEvents  int
 	LastCheckTime string
 	IsChecking    bool
 	// Dashboard
 	Providers []ProviderCard
-	Events    []EventItem
 	// Provider detail
-	Provider *struct {
-		Name             string
-		Status           string
-		Health           int
-		URL              string
-		Pinned           bool
-		Note             string
-		APIKey           string
-		AccessToken      string
-		APIFormat        string
-		ClientMode       string
-		CodexUA          string
-		CodexOriginator  string
-		ClaudeCodeUA     string
-		AnthropicVersion string
-		AnthropicBeta    string
-		Priority         float64
-		Disabled         bool
-		RoutePaused      bool
-	}
-	Models []ModelRow
+	Provider *providerDetail
+	Models   []ModelRow
 	// Models view
 	ModelGroups []ModelGroup
 	Vendors     []string
@@ -222,6 +251,7 @@ type pageData struct {
 
 // FingerprintViewRow is the view model for the fingerprint results table.
 type FingerprintViewRow struct {
+	Answers        []string
 	ProviderName   string
 	Model          string
 	L1, L2, L3, L4 string // "1/1", "2/3" format
@@ -236,6 +266,7 @@ type FingerprintViewRow struct {
 
 func New(cfg *config.AppConfig, st *store.Store, eng *checker.Engine, providers []provider.Provider) (*Server, error) {
 	funcMap := template.FuncMap{
+		"pathSegment": url.PathEscape,
 		"deref": func(f *float64) float64 {
 			if f == nil {
 				return 0
@@ -245,10 +276,9 @@ func New(cfg *config.AppConfig, st *store.Store, eng *checker.Engine, providers 
 		"divf": func(a int64, b float64) float64 {
 			return float64(a) / b
 		},
-		"quota2usd": func(q float64) float64 {
-			return q / 500000.0
-		},
-		"relTime": relTime,
+
+		"relTime":    relTime,
+		"assessment": provider.AssessmentLabel,
 		"isStale": func(t time.Time) bool {
 			return !t.IsZero() && time.Since(t) > 48*time.Hour
 		},
@@ -260,7 +290,7 @@ func New(cfg *config.AppConfig, st *store.Store, eng *checker.Engine, providers 
 	}
 
 	// Parse each page template independently with layout to avoid define conflicts
-	pages := []string{"dashboard.html", "provider.html", "models.html", "add_provider.html", "fingerprint.html", "proxy.html"}
+	pages := []string{"dashboard.html", "provider.html", "models.html", "add_provider.html", "fingerprint.html", "proxy.html", "run.html"}
 	tmpls := make(map[string]*template.Template)
 	for _, page := range pages {
 		t, err := template.New("").Funcs(funcMap).ParseFS(tmplFS, "layout.html", page)
@@ -276,7 +306,13 @@ func New(cfg *config.AppConfig, st *store.Store, eng *checker.Engine, providers 
 	}
 	tmpls["fragments"] = fragTmpl
 
-	return &Server{
+	var lastCheck time.Time
+	if st != nil {
+		lastCheck, _ = st.LastScheduledCheck()
+	}
+	_, fileErr := os.Stat(cfg.ProvidersFile)
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	return &Server{lastCheck: lastCheck, activeProviders: make(map[string]providerCheck), filePresent: fileErr == nil, workCtx: workCtx, cancelWork: cancelWork,
 		cfg:       cfg,
 		store:     st,
 		engine:    eng,
@@ -286,7 +322,7 @@ func New(cfg *config.AppConfig, st *store.Store, eng *checker.Engine, providers 
 	}, nil
 }
 
-func (s *Server) Start(ctx context.Context) error {
+func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 
 	// Static files
@@ -295,18 +331,23 @@ func (s *Server) Start(ctx context.Context) error {
 
 	// Pages
 	mux.HandleFunc("GET /{$}", s.handleDashboard)
+	mux.HandleFunc("GET /checks/{id}", s.handleCheckRun)
 	mux.HandleFunc("GET /models", s.handleModels)
 	mux.HandleFunc("GET /models/providers", s.handleModelProviders)
 	mux.HandleFunc("GET /fingerprint", s.handleFingerprint)
+	mux.HandleFunc("GET /proxy", s.handleProxy)
 	mux.HandleFunc("GET /provider/add", s.handleAddProviderPage)
 	mux.HandleFunc("GET /provider/{name}", s.handleProvider)
 
 	// API
+	mux.HandleFunc("POST /api/v1/check/stream-tools", s.handleStreamToolsCheck)
+	mux.HandleFunc("DELETE /api/v1/check/runs/{id}", s.handleCancelCheck)
 	mux.HandleFunc("POST /api/v1/check/trigger", s.handleTriggerCheck)
 	mux.HandleFunc("POST /api/v1/check/trigger/{name}", s.handleTriggerSingleCheck)
 	mux.HandleFunc("POST /api/v1/fingerprint/trigger", s.handleTriggerFingerprint)
 	mux.HandleFunc("GET /api/v1/providers", s.handleGetProviders)
 	mux.HandleFunc("GET /api/v1/providers/{name}/config", s.handleGetProviderConfig)
+	mux.HandleFunc("POST /api/v1/providers/{name}/credentials/{field}", s.handleProviderCredential)
 	mux.HandleFunc("POST /api/v1/providers", s.handleAddProvider)
 	mux.HandleFunc("DELETE /api/v1/providers/{name}", s.handleDeleteProvider)
 	mux.HandleFunc("POST /api/v1/providers/{name}/pin", s.handleTogglePin)
@@ -315,15 +356,17 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("POST /api/v1/providers/{name}/note", s.handleUpdateNote)
 	mux.HandleFunc("POST /api/v1/providers/{name}/edit", s.handleEditProvider)
 	mux.HandleFunc("GET /api/v1/status", s.handleGetStatus)
-	mux.HandleFunc("POST /api/v1/events/read", s.handleMarkEventsRead)
 	mux.HandleFunc("GET /api/v1/sse", s.sseHub.HandleSSE)
 
-	// Proxy routes (only when proxy is configured)
+	root := http.NewServeMux()
+	root.Handle("/", adminHandler(s.cfg, mux))
+
+	// Keep public inference routes independent of management credentials.
 	if s.proxy != nil {
-		mux.HandleFunc("/v1/chat/completions", s.proxy.HandleChatCompletions())
-		mux.HandleFunc("/v1/responses", s.proxy.HandleResponses())
-		mux.HandleFunc("/v1/models", s.proxy.HandleModels())
-		mux.HandleFunc("GET /proxy", s.handleProxy)
+		root.HandleFunc("/v1/chat/completions", s.proxy.HandleChatCompletions())
+		root.HandleFunc("/v1/responses", s.proxy.HandleResponses())
+		root.HandleFunc("/v1/models", s.proxy.HandleModels())
+
 		mux.HandleFunc("GET /api/v1/proxy/stats", s.handleProxyStats)
 		mux.HandleFunc("GET /api/v1/proxy/traces", s.handleProxyTraces)
 		mux.HandleFunc("GET /api/v1/proxy/traces/stats", s.handleProxyTraceStats)
@@ -331,23 +374,34 @@ func (s *Server) Start(ctx context.Context) error {
 		mux.HandleFunc("POST /api/v1/routing/explain", s.handleRoutingExplain)
 	}
 
-	s.httpSrv = &http.Server{
-		Addr:    s.cfg.Listen,
-		Handler: csrfHandler(mux),
-	}
+	return root
+}
 
-	go func() {
-		<-ctx.Done()
+func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
+	stop := context.AfterFunc(ctx, s.cancelWork)
+	defer stop()
+	s.httpSrv = &http.Server{
+		Addr: s.cfg.Listen, Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout: 90 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	result := make(chan error, 1)
+	go func() { result <- s.httpSrv.Serve(listener) }()
+	log.Printf("Dashboard: http://%s", s.cfg.Listen)
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		s.httpSrv.Shutdown(shutdownCtx)
-	}()
-
-	log.Printf("Dashboard: http://%s", s.cfg.Listen)
-	if err := s.httpSrv.ListenAndServe(); err != http.ErrServerClosed {
-		return err
+		if err := s.httpSrv.Shutdown(shutdownCtx); err != nil {
+			s.httpSrv.Close()
+			return err
+		}
+		if err := <-result; err != http.ErrServerClosed {
+			return err
+		}
+		return nil
 	}
-	return nil
 }
 
 // SetScheduler wires the scheduler into the server.
@@ -355,9 +409,9 @@ func (s *Server) SetScheduler(sched *scheduler.Scheduler) {
 	s.sched = sched
 }
 
-// SetNotifier wires the notifier into the server.
-func (s *Server) SetNotifier(n *notifier.Notifier) {
-	s.notifier = n
+func (s *Server) StopJobs() {
+	s.cancelWork()
+	s.jobs.Wait()
 }
 
 // SetProxy wires the reverse proxy into the server.
@@ -376,11 +430,8 @@ func (s *Server) basePageData(title string) pageData {
 		lastCheckStr = lastCheck.Format("15:04:05")
 	}
 
-	unread, _ := s.store.GetUnreadEventCount()
-
 	return pageData{
 		Title:         title,
-		UnreadEvents:  unread,
 		LastCheckTime: lastCheckStr,
 		IsChecking:    checking,
 	}

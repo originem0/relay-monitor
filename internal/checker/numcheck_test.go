@@ -10,6 +10,7 @@ func TestCheckNum(t *testing.T) {
 		tol      float64
 		want     bool
 	}{
+		{"rejected intermediate", "I considered 126. My final answer is 125.", 126, 0.01, false},
 		{"pure number", "126", 126, 0.01, true},
 		{"with text", "答案是126", 126, 0.01, true},
 		{"dollar sign", "$97.5", 97.5, 0.01, true},

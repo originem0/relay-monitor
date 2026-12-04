@@ -1,11 +1,9 @@
 package checker
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -52,7 +50,7 @@ func ProbeStreaming(ctx context.Context, client *http.Client, baseURL, apiKey, m
 // ProbeCapabilities tests both tool_use and streaming for a chat-format model.
 func ProbeCapabilities(ctx context.Context, client *http.Client, baseURL, apiKey, modelID, apiFormat string, profile clientprofile.Config) CapabilityProbe {
 	streaming := ProbeStreaming(ctx, client, baseURL, apiKey, modelID, apiFormat, profile)
-	time.Sleep(time.Second) // Brief pause between probes
+	waitInterval(ctx, time.Second) // Brief pause between probes
 	toolUse := ProbeToolUse(ctx, client, baseURL, apiKey, modelID, apiFormat, profile)
 	return CapabilityProbe{
 		ToolUse:   toolUse,
@@ -61,17 +59,24 @@ func ProbeCapabilities(ctx context.Context, client *http.Client, baseURL, apiKey
 }
 
 // ProbeResponsesCapabilities probes /responses support more precisely than a single boolean.
-func ProbeResponsesCapabilities(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config) ResponsesCapabilities {
+func ProbeResponsesCapabilities(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config, streamDemand bool) ResponsesCapabilities {
 	mode := profile.ModeFor(modelID)
 	profile = profile.WithMode(mode)
 	basic := probeResponsesBasic(ctx, client, baseURL, apiKey, modelID, profile)
-	if basic == nil || !*basic {
-		return ResponsesCapabilities{Basic: basic}
+	if basic == nil {
+		return ResponsesCapabilities{}
+	}
+	if !*basic {
+		caps := ResponsesCapabilities{Basic: basic}
+		if streamDemand {
+			caps.Streaming = probeResponsesStreaming(ctx, client, baseURL, apiKey, modelID, profile)
+		}
+		return caps
 	}
 
-	time.Sleep(time.Second)
+	waitInterval(ctx, time.Second)
 	streaming := probeResponsesStreaming(ctx, client, baseURL, apiKey, modelID, profile)
-	time.Sleep(time.Second)
+	waitInterval(ctx, time.Second)
 	toolUse := probeResponsesToolUse(ctx, client, baseURL, apiKey, modelID, profile)
 
 	return ResponsesCapabilities{
@@ -147,8 +152,16 @@ func probeChatToolUse(ctx context.Context, client *http.Client, baseURL, apiKey,
 	if !exists {
 		return boolPtr(false)
 	}
-	calls, ok := toolCalls.([]any)
-	return boolPtr(ok && len(calls) > 0)
+	calls, _ := toolCalls.([]any)
+	for _, raw := range calls {
+		c, _ := raw.(map[string]any)
+		fn, _ := c["function"].(map[string]any)
+		var args struct{ City string }
+		if strVal(c, "id") != "" && strVal(fn, "name") == "get_weather" && json.Unmarshal([]byte(strVal(fn, "arguments")), &args) == nil && args.City != "" {
+			return boolPtr(true)
+		}
+	}
+	return boolPtr(false)
 }
 
 func probeChatStreaming(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config) *bool {
@@ -181,30 +194,7 @@ func probeChatStreaming(ctx context.Context, client *http.Client, baseURL, apiKe
 		return classifyCapabilityStatus(resp.StatusCode)
 	}
 
-	ct := resp.Header.Get("Content-Type")
-	if !strings.Contains(ct, "text/event-stream") && !strings.Contains(ct, "application/x-ndjson") {
-		return boolPtr(false)
-	}
-
-	if strings.Contains(ct, "application/x-ndjson") {
-		payload, err := readFirstNDJSON(resp.Body)
-		if err != nil {
-			if err == io.EOF {
-				return boolPtr(false)
-			}
-			return nil
-		}
-		return boolPtr(len(payload) > 0)
-	}
-
-	firstPayload, err := readFirstSSEPayload(resp.Body)
-	if err != nil {
-		if err == io.EOF {
-			return boolPtr(false)
-		}
-		return nil
-	}
-	return boolPtr(len(firstPayload) > 0)
+	return completedStream(resp, "chat")
 }
 
 func probeResponsesBasic(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config) *bool {
@@ -297,69 +287,25 @@ func probeResponsesToolUse(ctx context.Context, client *http.Client, baseURL, ap
 		return nil
 	}
 
-	facts, err := responsefmt.InspectPayload(body, false)
-	if err != nil {
+	if _, err := responsefmt.InspectPayload(body, true); err != nil {
 		return boolPtr(false)
 	}
-	return boolPtr(facts.HasFunctionCall)
+	var sample struct{ Output []probeCall }
+	if json.Unmarshal(body, &sample) != nil {
+		return boolPtr(false)
+	}
+	for _, call := range sample.Output {
+		var args struct{ City string }
+		if call.Name == "get_weather" && call.CallID != "" && json.Unmarshal([]byte(call.Arguments), &args) == nil && args.City != "" {
+			return boolPtr(true)
+		}
+	}
+	return boolPtr(false)
 }
 
 func probeResponsesStreaming(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config) *bool {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	url := strings.TrimRight(baseURL, "/") + "/responses"
-	payload, _ := json.Marshal(map[string]any{
-		"model":  modelID,
-		"input":  "Say hello",
-		"stream": true,
-	})
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	profile.ApplyHeaders(req, modelID)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return classifyCapabilityStatus(resp.StatusCode)
-	}
-
-	ct := resp.Header.Get("Content-Type")
-	if !strings.Contains(ct, "text/event-stream") && !strings.Contains(ct, "application/x-ndjson") {
-		return boolPtr(false)
-	}
-
-	var (
-		body    []byte
-		readErr error
-	)
-	if strings.Contains(ct, "application/x-ndjson") {
-		body, readErr = readFirstNDJSON(resp.Body)
-	} else {
-		body, readErr = readFirstSSEPayload(resp.Body)
-	}
-	if readErr != nil {
-		if readErr == io.EOF {
-			return boolPtr(false)
-		}
-		return nil
-	}
-	if len(body) == 0 {
-		return boolPtr(false)
-	}
-	if _, err := responsefmt.ValidateStreamEvent(body); err != nil {
-		return boolPtr(false)
-	}
-	return boolPtr(true)
+	_, ok := responsesSample(ctx, client, baseURL, apiKey, modelID, "Say hello", profile, withoutTools)
+	return ok
 }
 
 func probeAnthropicToolUse(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config) *bool {
@@ -449,24 +395,7 @@ func probeAnthropicStreaming(ctx context.Context, client *http.Client, baseURL, 
 	if resp.StatusCode != http.StatusOK {
 		return classifyCapabilityStatus(resp.StatusCode)
 	}
-	if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		return boolPtr(false)
-	}
-
-	body, err := readFirstSSEPayload(resp.Body)
-	if err != nil {
-		if err == io.EOF {
-			return boolPtr(false)
-		}
-		return nil
-	}
-	var event struct {
-		Type string `json:"type"`
-	}
-	if json.Unmarshal(body, &event) != nil || event.Type == "" || event.Type == "error" {
-		return boolPtr(false)
-	}
-	return boolPtr(true)
+	return completedStream(resp, "anthropic")
 }
 
 func classifyCapabilityStatus(statusCode int) *bool {
@@ -488,53 +417,6 @@ func classifyCapabilityStatus(statusCode int) *bool {
 	default:
 		return nil
 	}
-}
-
-func readFirstSSEPayload(r io.Reader) ([]byte, error) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
-	var dataLines []string
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			if len(dataLines) > 0 {
-				return []byte(strings.Join(dataLines, "\n")), nil
-			}
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			continue
-		}
-		dataLines = append(dataLines, payload)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	if len(dataLines) > 0 {
-		return []byte(strings.Join(dataLines, "\n")), nil
-	}
-	return nil, io.EOF
-}
-
-func readFirstNDJSON(r io.Reader) ([]byte, error) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || line == "[DONE]" {
-			continue
-		}
-		return []byte(line), nil
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	return nil, io.EOF
 }
 
 func boolPtr(v bool) *bool {

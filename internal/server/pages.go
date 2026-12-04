@@ -4,23 +4,22 @@ package server
 // a single provider's detail page and the fingerprint report.
 
 import (
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"relay-monitor/internal/checker"
-	"relay-monitor/internal/clientprofile"
+
 	"relay-monitor/internal/provider"
 	"relay-monitor/internal/store"
 )
-
-// isClaudeModel returns true if the model name is an Anthropic Claude model.
-func isClaudeModel(model string) bool {
-	return clientprofile.IsClaudeModel(model)
-}
 
 // providerTier groups dashboard cards by current usability for sorting (lower =
 // higher up). It separates a temporarily-down station that still has fresh usable
@@ -66,19 +65,27 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, dp := range dbProviders {
+		if _, configured := provMeta[dp.Name]; !configured {
+			continue
+		}
 		card := ProviderCard{
-			Name:     dp.Name,
-			Status:   dp.Status,
-			Platform: dp.Platform,
-			URL:      dp.BaseURL,
-			Health:   int(dp.Health),
-			Balance:  dp.LastBalance,
+			Name:         dp.Name,
+			Status:       dp.Status,
+			Platform:     dp.Platform,
+			URL:          dp.BaseURL,
+			Health:       int(dp.Health),
+			BalanceError: dp.BalanceError, BalanceUpdated: dp.BalanceCheckedAt.Time,
 			ErrorMsg: dp.LastError,
 		}
 		if meta, ok := provMeta[dp.Name]; ok {
 			card.Pinned = meta.Pinned
 			card.Note = meta.Note
 			card.HasAccessToken = meta.AccessToken != ""
+			if dp.LastBalance != nil && card.HasAccessToken {
+				usd := *dp.LastBalance / meta.QuotaUnit()
+				card.Balance = &usd
+				card.LowBalance = s.cfg.BalanceThreshold > 0 && usd <= s.cfg.BalanceThreshold
+			}
 			card.Disabled = meta.Disabled
 			card.RoutePaused = meta.RoutePaused
 		}
@@ -129,24 +136,23 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return a.CheckedAt.After(b.CheckedAt)
 	})
 
-	// Events
-	events, _ := s.store.GetRecentEvents(20)
-	for _, e := range events {
-		data.Events = append(data.Events, EventItem{
-			Type:      e.Type,
-			Provider:  e.Provider,
-			Model:     e.Model,
-			Message:   e.Message,
-			CreatedAt: e.CreatedAt.Format("15:04"),
-			Read:      e.Read,
-		})
-	}
-
 	s.render(w, "dashboard.html", data)
+}
+
+func (s *Server) providerMap() map[string]provider.Provider {
+	ps := make(map[string]provider.Provider)
+	for _, p := range s.ProvidersSnapshot() {
+		ps[p.Name] = p
+	}
+	return ps
+}
+func ccCompatible(p provider.Provider, model string, c store.CapabilityRow) bool {
+	return provider.ResolveClientMode(p.ClientMode, model) == provider.ClientModeClaudeCode && c.ChatTestedAt.Valid && time.Since(c.ChatTestedAt.Time) <= 48*time.Hour && c.ToolUse != nil && *c.ToolUse && c.Streaming != nil && *c.Streaming
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	data := s.basePageData("模型视图")
+	configured := s.providerMap()
 
 	latestResults, err := s.store.GetLatestResults()
 	if err != nil {
@@ -174,6 +180,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	var order []modelKey
 
 	for _, cr := range latestResults {
+		if _, ok := configured[cr.ProviderName]; !ok {
+			continue
+		}
 		k := modelKey{cr.Model, cr.Vendor}
 		if _, exists := grouped[k]; !exists {
 			order = append(order, k)
@@ -223,12 +232,16 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			// rendered on demand by handleModelProviders so this page stays small.
 			if caps, ok := allCaps[pr.providerID]; ok {
 				if cap, ok := caps[k.model]; ok {
-					if cap.ToolUse != nil && *cap.ToolUse && cap.Streaming != nil && *cap.Streaming && isClaudeModel(k.model) {
+					if pr.correct && ccCompatible(configured[pr.providerName], k.model, cap) {
 						anyCC = true
 					}
 				}
 			}
 			if fp, ok := fpByKey[[2]string{pr.providerName, k.model}]; ok {
+				mg.HasFingerprint = true
+				if fp.Verdict == "GENUINE" {
+					mg.MeetsBaseline = true
+				}
 				if fp.TotalScore > mg.BestFPScore {
 					mg.BestFPScore = fp.TotalScore
 				}
@@ -279,6 +292,8 @@ func (s *Server) handleModelProviders(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	configured := s.providerMap()
+	latestResults = slices.DeleteFunc(latestResults, func(r store.CheckResultRow) bool { _, ok := configured[r.ProviderName]; return !ok })
 	var bestProvider string
 	var bestLatency int64
 	for _, cr := range latestResults {
@@ -320,7 +335,7 @@ func (s *Server) handleModelProviders(w http.ResponseWriter, r *http.Request) {
 			if cap, ok := caps[model]; ok {
 				row.ToolUse = boolStr(cap.ToolUse)
 				row.Streaming = boolStr(cap.Streaming)
-				row.CCCompat = cap.ToolUse != nil && *cap.ToolUse && cap.Streaming != nil && *cap.Streaming && isClaudeModel(model)
+				row.CCCompat = cr.Correct && ccCompatible(configured[cr.ProviderName], model, cap)
 			}
 		}
 		if fp, ok := fpByProvider[cr.ProviderName]; ok {
@@ -354,6 +369,11 @@ func (s *Server) handleModelProviders(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	provMeta := s.findProvider(name)
+	if provMeta == nil {
+		http.NotFound(w, r)
+		return
+	}
 	dp, err := s.store.GetProviderByName(name)
 	if err != nil {
 		http.Redirect(w, r, "/", http.StatusFound)
@@ -361,47 +381,31 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := s.basePageData(dp.Name)
-	provMeta := s.findProvider(dp.Name)
-	data.Provider = &struct {
-		Name             string
-		Status           string
-		Health           int
-		URL              string
-		Pinned           bool
-		Note             string
-		APIKey           string
-		AccessToken      string
-		APIFormat        string
-		ClientMode       string
-		CodexUA          string
-		CodexOriginator  string
-		ClaudeCodeUA     string
-		AnthropicVersion string
-		AnthropicBeta    string
-		Priority         float64
-		Disabled         bool
-		RoutePaused      bool
-	}{
-		Name:   dp.Name,
-		Status: dp.Status,
-		Health: int(dp.Health),
-		URL:    dp.BaseURL,
+	data.Provider = &providerDetail{
+		Name:                   dp.Name,
+		Status:                 dp.Status,
+		Health:                 int(dp.Health),
+		URL:                    dp.BaseURL,
+		Pinned:                 provMeta.Pinned,
+		Note:                   provMeta.Note,
+		HasAPIKey:              provMeta.APIKey != "",
+		HasAccessToken:         provMeta.AccessToken != "",
+		BalanceError:           dp.BalanceError,
+		APIFormat:              provMeta.APIFormat,
+		ClientMode:             provider.NormalizeClientMode(provMeta.ClientMode),
+		CodexUA:                provMeta.CodexUserAgent,
+		CodexOriginator:        provMeta.CodexOriginator,
+		ClaudeCodeUA:           provMeta.ClaudeCodeUserAgent,
+		AnthropicVersion:       provMeta.AnthropicVersion,
+		AnthropicBeta:          provMeta.AnthropicBeta,
+		Priority:               provMeta.Priority,
+		Disabled:               provMeta.Disabled,
+		RoutePaused:            provMeta.RoutePaused,
+		UseOutboundProxy:       provMeta.UseOutboundProxy,
+		OutboundProxyAvailable: s.cfg.OutboundProxyURL != "",
 	}
-	if provMeta != nil {
-		data.Provider.Pinned = provMeta.Pinned
-		data.Provider.Note = provMeta.Note
-		data.Provider.APIKey = provMeta.APIKey
-		data.Provider.AccessToken = provMeta.AccessToken
-		data.Provider.APIFormat = provMeta.APIFormat
-		data.Provider.ClientMode = provider.NormalizeClientMode(provMeta.ClientMode)
-		data.Provider.CodexUA = provMeta.CodexUserAgent
-		data.Provider.CodexOriginator = provMeta.CodexOriginator
-		data.Provider.ClaudeCodeUA = provMeta.ClaudeCodeUserAgent
-		data.Provider.AnthropicVersion = provMeta.AnthropicVersion
-		data.Provider.AnthropicBeta = provMeta.AnthropicBeta
-		data.Provider.Priority = provMeta.Priority
-		data.Provider.Disabled = provMeta.Disabled
-		data.Provider.RoutePaused = provMeta.RoutePaused
+	if data.Provider.HasAccessToken && dp.LastBalance != nil {
+		data.Provider.Balance = fmt.Sprintf("$%.2f", *dp.LastBalance/provMeta.QuotaUnit())
 	}
 
 	// Get stored test results for this provider
@@ -409,6 +413,10 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 	resultMap := make(map[string]store.CheckResultRow)
 	for _, cr := range storedResults {
 		resultMap[cr.Model] = cr
+		if cr.CheckedAt.After(data.Provider.ResultsAt) {
+			data.Provider.ResultsAt = cr.CheckedAt
+			data.Provider.ResultsRunID = cr.RunID
+		}
 	}
 
 	// Page loads must never depend on an external relay. The explicit check
@@ -455,9 +463,9 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFingerprint(w http.ResponseWriter, r *http.Request) {
-	data := s.basePageData("指纹鉴别")
+	data := s.basePageData("能力回归")
 
-	rows, _ := s.store.GetLatestFingerprints()
+	rows, _ := s.store.FingerprintReport()
 	for _, row := range rows {
 		vr := FingerprintViewRow{
 			ProviderName:  row.ProviderName,
@@ -469,16 +477,26 @@ func (s *Server) handleFingerprint(w http.ResponseWriter, r *http.Request) {
 			SelfIDVerdict: row.SelfIDVerdict,
 			SelfIDDetail:  row.SelfIDDetail,
 		}
-		// Format L1-L4 as "correct/total" using question counts per level
-		levelTotals := map[int]int{}
-		for _, q := range checker.FingerprintQuestions {
-			levelTotals[q.Level]++
+		var answers map[string]checker.FingerprintAnswer
+		levelTotals := make(map[int]int)
+		if json.Unmarshal([]byte(row.AnswersJSON), &answers) == nil {
+			for _, q := range checker.FingerprintQuestions {
+				if ans, ok := answers[q.ID]; ok {
+					if !ans.NetworkError {
+						levelTotals[q.Level]++
+					}
+					vr.Answers = append(vr.Answers, fmt.Sprintf("%s · %s", q.ID, checker.TruncateRunes(ans.Raw, 500)))
+				}
+			}
 		}
 		vr.L1 = fmt.Sprintf("%d/%d", row.L1, levelTotals[1])
 		vr.L2 = fmt.Sprintf("%d/%d", row.L2, levelTotals[2])
 		vr.L3 = fmt.Sprintf("%d/%d", row.L3, levelTotals[3])
 		vr.L4 = fmt.Sprintf("%d/%d", row.L4, levelTotals[4])
 
+		if len(answers) == 0 {
+			vr.L1, vr.L2, vr.L3, vr.L4 = fmt.Sprint(row.L1), fmt.Sprint(row.L2), fmt.Sprint(row.L3), fmt.Sprint(row.L4)
+		}
 		switch {
 		case row.Verdict == "GENUINE":
 			vr.VerdictClass = "verdict-good"
@@ -493,4 +511,20 @@ func (s *Server) handleFingerprint(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.render(w, "fingerprint.html", data)
+}
+
+func (s *Server) handleCheckRun(w http.ResponseWriter, r *http.Request) {
+	run, results, err := s.store.CheckRun(r.PathValue("id"))
+	if errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "尚无检测记录", 404)
+		return
+	}
+	if err != nil {
+		http.Error(w, "读取检测记录失败", 500)
+		return
+	}
+	data := s.basePageData("巡检结果")
+	data.Run = &run
+	data.RunResults = results
+	s.render(w, "run.html", data)
 }

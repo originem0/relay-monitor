@@ -170,7 +170,7 @@ func TestFailoverChainProducesCorrectTrace(t *testing.T) {
 	}
 
 	// Stats: healthy should have 1 success
-	snap2, _ := p.stats.snapshot(2, "m1")
+	snap2, _ := p.stats.snapshot(routeKey{2, "m1", "chat"})
 	if snap2.Requests != 1 || snap2.Errors != 0 {
 		t.Errorf("provider 2: requests=%d errors=%d, want 1/0", snap2.Requests, snap2.Errors)
 	}
@@ -401,7 +401,7 @@ func TestBreakerOpenBypassAndRecovery(t *testing.T) {
 	p.RebuildTable(results, dbProvs, memProvs, nil, nil)
 
 	// Phase 1: Force breaker open on A → all traffic goes to B
-	p.breakers.ForceState(1, "m1", BreakerOpen)
+	p.breakers.ForceState(routeKey{1, "m1", "chat"}, BreakerOpen)
 
 	for i := 0; i < 5; i++ {
 		rec := httptest.NewRecorder()
@@ -419,7 +419,7 @@ func TestBreakerOpenBypassAndRecovery(t *testing.T) {
 	}
 
 	// Phase 2: Transition to half-open → A gets a probe → succeeds → back to healthy
-	p.breakers.ForceState(1, "m1", BreakerHalfOpen)
+	p.breakers.ForceState(routeKey{1, "m1", "chat"}, BreakerHalfOpen)
 
 	hitsA.Store(0)
 	hitsB.Store(0)
@@ -440,7 +440,7 @@ func TestBreakerOpenBypassAndRecovery(t *testing.T) {
 	// In either case, if A got a hit and succeeded, its breaker should be healthy.
 	if hitsA.Load() > 0 {
 		// A was probed and succeeded
-		state := p.breakers.GetState(1, "m1")
+		state := p.breakers.GetState(routeKey{1, "m1", "chat"})
 		if state != BreakerHealthy {
 			t.Errorf("after probe success: breaker = %s, want healthy", state)
 		}
@@ -448,8 +448,8 @@ func TestBreakerOpenBypassAndRecovery(t *testing.T) {
 		// B was selected first (A ranked too low). Manually call RecordSuccess
 		// to simulate what would happen when the proxy eventually probes A.
 		// This tests the breaker state machine itself.
-		p.breakers.RecordSuccess(1, "m1")
-		state := p.breakers.GetState(1, "m1")
+		p.breakers.RecordSuccess(routeKey{1, "m1", "chat"})
+		state := p.breakers.GetState(routeKey{1, "m1", "chat"})
 		if state != BreakerHealthy {
 			t.Fatalf("RecordSuccess should reset to healthy, got %s", state)
 		}
@@ -520,13 +520,8 @@ func TestStreamInterruptProducesPartialTrace(t *testing.T) {
 		t.Fatal("trace not found")
 	}
 
-	// Stream started but the server closed early — this is a "partial" or "ok" depending
-	// on whether the stream ended cleanly (EOF without [DONE]).
-	// For chat streams, pipeStream returns forwardDone on scanner error (no [DONE]).
-	if trace.FinalStatus != "partial" && trace.FinalStatus != "ok" {
-		// pipeStream considers EOF after some data as forwardOK in some paths;
-		// the key test is that the trace exists and has attempt data
-		t.Logf("final_status = %s (acceptable)", trace.FinalStatus)
+	if trace.FinalStatus != "partial" {
+		t.Fatalf("final_status = %q, want partial", trace.FinalStatus)
 	}
 
 	if len(trace.Attempts) != 1 {
@@ -631,20 +626,21 @@ func TestSelectWithExplanationAllFilterReasons(t *testing.T) {
 		{ID: 4, Name: "good", BaseURL: "https://g.example.com/v1", Status: "ok", Health: 100, APIFormat: "chat"},
 	}
 	memProviders := []provider.Provider{
-		{Name: "responses-only", APIKey: "k1"},
-		{Name: "broken", APIKey: "k2"},
-		{Name: "no-tools", APIKey: "k3"},
-		{Name: "good", APIKey: "k4"},
+		{Name: "responses-only", BaseURL: "https://r.example.com/v1", APIKey: "k1"},
+		{Name: "broken", BaseURL: "https://b.example.com/v1", APIKey: "k2"},
+		{Name: "no-tools", BaseURL: "https://n.example.com/v1", APIKey: "k3"},
+		{Name: "good", BaseURL: "https://g.example.com/v1", APIKey: "k4"},
 	}
 	caps := map[int64]map[string]store.CapabilityRow{
 		3: {"m1": {Streaming: &trueVal, ToolUse: &falseVal}},
 		4: {"m1": {Streaming: &trueVal, ToolUse: &trueVal}},
 	}
+	stampCapabilities(caps)
 
 	rt.Rebuild(results, dbProviders, memProviders, nil, caps)
 
 	breakers := NewBreakers()
-	breakers.ForceState(2, "m1", BreakerOpen)
+	breakers.ForceState(routeKey{2, "m1", "chat"}, BreakerOpen)
 
 	// Chat request with tools → should filter out: responses-only (format), broken (breaker), no-tools (capability)
 	req := RequestRequirements{NeedsTools: true}
@@ -725,7 +721,7 @@ func TestForcedProbeRecoversWhenAllBreakersOpen(t *testing.T) {
 	})
 
 	// The only provider for m1 is circuit-broken.
-	p.breakers.ForceState(1, "m1", BreakerOpen)
+	p.breakers.ForceState(routeKey{1, "m1", "chat"}, BreakerOpen)
 
 	rec := httptest.NewRecorder()
 	p.proxyRequest(rec, proxyReq("m1"), "chat", "/chat/completions")
@@ -738,7 +734,7 @@ func TestForcedProbeRecoversWhenAllBreakersOpen(t *testing.T) {
 		t.Fatalf("upstream hits = %d, want 1 (single forced probe)", hits.Load())
 	}
 	// A successful probe resets the breaker to healthy.
-	if s := p.breakers.GetState(1, "m1"); s != BreakerHealthy {
+	if s := p.breakers.GetState(routeKey{1, "m1", "chat"}); s != BreakerHealthy {
 		t.Errorf("breaker after successful probe = %s, want healthy", s)
 	}
 }
@@ -764,6 +760,7 @@ func TestUnknownModelIs404ButFilteredIs503(t *testing.T) {
 	caps := map[int64]map[string]store.CapabilityRow{
 		1: {"m1": {Streaming: &trueVal, ToolUse: &falseVal}},
 	}
+	stampCapabilities(caps)
 	p.RebuildTable(results, dbProviders, memProviders, nil, caps)
 
 	// (a) Model not in the routing table at all → genuine 404 model_not_found.
@@ -818,7 +815,7 @@ func TestModelGone404TripsBreaker(t *testing.T) {
 		p.proxyRequest(rec, proxyReq("m1"), "chat", "/chat/completions")
 	}
 
-	if s := p.breakers.GetState(1, "m1"); s != BreakerOpen {
+	if s := p.breakers.GetState(routeKey{1, "m1", "chat"}); s != BreakerOpen {
 		t.Errorf("breaker after 3x model_gone(404) = %s, want open", s)
 	}
 }

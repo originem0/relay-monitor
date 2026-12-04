@@ -20,7 +20,7 @@
         <label>指纹</label>
         <select id="filter-fp" onchange="filterModels()">
             <option value="">全部</option>
-            <option value="genuine">GENUINE</option>
+            <option value="genuine">达到能力基线</option>
             <option value="has">有精确结果</option>
             <option value="none">无精确结果</option>
         </select>
@@ -51,7 +51,7 @@
         </thead>
         <tbody>
             {{range .ModelGroups}}
-            <tr class="model-row" data-vendor="{{.Vendor}}" data-compat="{{if .CCCompat}}cc{{end}}" data-providers="{{.AvailableCount}}" data-latency="{{.BestLatencyMs}}" data-name="{{.Model}}" data-fpscore="{{.BestFPScore}}">
+            <tr class="model-row" data-vendor="{{.Vendor}}" data-compat="{{if .CCCompat}}cc{{end}}" data-providers="{{.AvailableCount}}" data-latency="{{.BestLatencyMs}}" data-name="{{.Model}}" data-fpscore="{{.BestFPScore}}" data-has-fp="{{.HasFingerprint}}" data-meets="{{.MeetsBaseline}}">
                 <td>
                     <span class="expand-toggle" onclick="toggleExpand(this)">&#9654;</span>
                 </td>
@@ -66,6 +66,23 @@
                 <td></td>
                 <td colspan="6">
                     <div class="detail-box">
+                        <div class="model-check-actions">
+                            <form method="post" action="/api/v1/check/stream-tools" hx-post="/api/v1/check/stream-tools" hx-disabled-elt="find button">
+                                <input type="hidden" name="model" value="{{.Model}}">
+                                <input type="hidden" name="scenario" value="single">
+                                <input type="hidden" name="tool_choice" value="auto">
+                                <button class="btn btn-sm" type="submit">检查流式兼容</button>
+                            </form>
+                            <details class="model-check-options">
+                                <summary class="text-dim">高级检查</summary>
+                                <form method="post" action="/api/v1/check/stream-tools" hx-post="/api/v1/check/stream-tools" hx-disabled-elt="find button">
+                                    <input type="hidden" name="model" value="{{.Model}}">
+                                    <label>检查流程 <select name="scenario"><option value="single">单轮流式（每站 1 次）</option><option value="roundtrip">工具结果往返（每站最多 2 次）</option></select></label>
+                                    <label>首轮工具调用 <select name="tool_choice"><option value="required">必须调用</option><option value="auto">模型自行选择</option></select></label>
+                                    <button class="btn btn-sm" type="submit">开始高级检查</button>
+                                </form>
+                            </details>
+                        </div>
                         <div class="model-provider-detail text-dim">点击后加载...</div>
                     </div>
                 </td>
@@ -153,9 +170,9 @@ function filterModels() {
         var show = true;
         if (vendor && p.row.dataset.vendor !== vendor) show = false;
         if (compat && !p.row.dataset.compat) show = false;
-        if (fp === 'genuine' && parseInt(p.row.dataset.fpscore) < 7) show = false;
-        if (fp === 'has' && parseInt(p.row.dataset.fpscore) === 0) show = false;
-        if (fp === 'none' && parseInt(p.row.dataset.fpscore) > 0) show = false;
+        if (fp === 'genuine' && p.row.dataset.meets !== 'true') show = false;
+        if (fp === 'has' && p.row.dataset.hasFp !== 'true') show = false;
+        if (fp === 'none' && p.row.dataset.hasFp === 'true') show = false;
         p.row.style.display = show ? '' : 'none';
         p.detail.style.display = 'none';
     });
@@ -169,7 +186,7 @@ function showConfigFromBtn(btn) {
             return resp.json();
         })
         .then(function(config) {
-            showConfig(btn.dataset.provider, config.base_url, config.api_key, btn.dataset.model, btn.dataset.cc === '1');
+            showConfig(btn.dataset.provider, config.base_url, config.provider_url, btn.dataset.model, btn.dataset.cc === '1');
         })
         .catch(function(err) {
             alert('配置加载失败：' + err.message);
@@ -179,14 +196,15 @@ function showConfigFromBtn(btn) {
         });
 }
 
-function showConfig(provider, baseURL, apiKey, model, ccCompat) {
+function showConfig(provider, baseURL, providerURL, model, ccCompat) {
     var modal = document.getElementById('config-modal');
     var title = document.getElementById('config-title');
     var body = document.getElementById('config-body');
     title.textContent = provider + ' / ' + model;
 
     // Strip /v1 suffix for Anthropic SDK (it appends its own paths)
-    var anthropicBase = baseURL.replace(/\/v1\/?$/, '');
+    var apiKey = "YOUR_API_KEY";
+    var anthropicBase = providerURL.replace(/\/v1\/?$/, '');
 
     var configs = [];
     if (ccCompat) {
@@ -200,18 +218,14 @@ function showConfig(provider, baseURL, apiKey, model, ccCompat) {
             }, null, 2),
             note: '端点须支持 Anthropic API 格式 (/v1/messages)'
         });
-        configs.push({
-            name: 'Claude Code (环境变量)',
-            text: 'export ANTHROPIC_BASE_URL="' + anthropicBase + '"\nexport ANTHROPIC_AUTH_TOKEN="' + apiKey + '"\nclaude'
-        });
     }
     configs.push({
         name: 'OpenCode (opencode.json)',
-        text: '{\n  "providers": {\n    "relay": {\n      "apiKey": "' + apiKey + '",\n      "baseURL": "' + baseURL + '/"\n    }\n  },\n  "models": {\n    "default": "relay/' + model + '"\n  }\n}'
+        text: JSON.stringify({provider: {relay: {npm: "@ai-sdk/openai-compatible", name: provider, options: {apiKey: apiKey, baseURL: baseURL}, models: {[model]: {name: model}}}}, model: "relay/" + model}, null, 2)
     });
     configs.push({
         name: 'Codex CLI (~/.codex/config.toml)',
-        text: 'model = "' + model + '"\nmodel_provider = "relay"\n\n[model_providers.relay]\nname = "' + provider + '"\nbase_url = "' + baseURL + '"\nwire_api = "responses"\nexperimental_bearer_token = "' + apiKey + '"'
+        text: 'model = ' + JSON.stringify(model) + '\nmodel_provider = "relay"\n\n[model_providers.relay]\nname = ' + JSON.stringify(provider) + '\nbase_url = ' + JSON.stringify(baseURL) + '\nwire_api = "responses"\nexperimental_bearer_token = "YOUR_API_KEY"'
     });
 
     var html = '';

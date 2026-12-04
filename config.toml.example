@@ -2,25 +2,33 @@
 # 复制为 config.toml 后填入实际值。config.toml 已被 .gitignore 忽略，
 # 不会进入版本控制（proxy.api_key 是凭据，切勿提交到公开仓库）。
 listen = "127.0.0.1:8090"          # 监听地址（仅本地，配合 nginx 反代）
+watch_models = []                  # 优先跟踪的模型 ID，例如 ["grok-4.6"]
+# admin_password = ""              # 直接远程管理使用 Basic 凭据（用户名 admin）
 check_interval = "8h"              # 定时巡检间隔
-retention_days = 7                 # 历史/事件保留天数（<1 时回退默认值 7）
+retention_days = 7                 # 检测历史保留天数（<1 时回退默认值 7）
 max_concurrency = 16               # 并发检测站点数（<1 时回退默认值 16）
 request_interval = "2s"            # 站内模型间隔
 max_models_per_provider = 40       # 单站单轮最多检测的模型数（0 = 不限制）
-                                   # 按厂商轮转取每家最强的若干个，每轮固定同一批；
+                                   # 优先关注与活跃模型，剩余名额按厂商分配。
                                    # 超出的模型不进快照，也不参与路由
-ssl_verify = true                  # SSL 证书验证（默认开启；仅在自签证书站点上关闭）
+ssl_verify = true                  # 校验上游证书与主机名，私有 CA 使用下方 tls_ca_files
 data_dir = "./data"                # SQLite 数据目录
-balance_threshold = 5.0            # 余额告警阈值
+balance_threshold = 5.0            # 站点余额标色阈值（美元，设为 0 关闭）
 providers_file = "providers.json"  # 站点列表文件
 external_url = ""                  # 外网访问地址（Proxy 页面展示用）
+# outbound_proxy_url = "http://127.0.0.1:10809" # HTTP(S) 出站代理。供选择「使用代理访问」的站点使用
 
-[proxy]
+[proxy]                            # 提供给客户端的统一 /v1 入口
 enabled = true
-# 留空则启动时自动生成一个随机 key 并打印到日志（不落盘）。
+# 留空则每次启动生成随机 key，写入 data_dir/proxy-api.key，权限 0600。
 # 要固定 key，在此填入；请勿把真实 key 提交到公开仓库。
 api_key = ""
 request_timeout = "30s"            # 非流式请求超时
 stream_first_byte_timeout = "30s"  # 流式首字节超时（仅约束首字节，不限制整条流时长）
 stream_idle_timeout = "60s"        # 流式空闲超时（流中途静默超过此值判定断流）
 max_retries = 2                    # 单请求最多换站重试次数
+max_request_body_bytes = 8388608   # 请求体上限，8 MiB
+max_responses_body_bytes = 2097152 # Responses 请求体上限，2 MiB
+
+# [tls_ca_files]
+# "relay.internal:8443" = "/etc/relay-monitor/private-ca.pem"

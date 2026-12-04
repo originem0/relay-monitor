@@ -4,14 +4,21 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"relay-monitor/internal/checker"
@@ -53,7 +60,6 @@ func main() {
 	var (
 		runAll      bool
 		listOnly    bool
-		verifyMode  bool
 		fingerprint bool
 		addMode     bool
 		removeMode  bool
@@ -67,8 +73,6 @@ func main() {
 			runAll = true
 		case "--list":
 			listOnly = true
-		case "--verify":
-			verifyMode = true
 		case "--fingerprint":
 			fingerprint = true
 		case "--add":
@@ -81,9 +85,11 @@ func main() {
 			printUsage()
 			return
 		default:
-			if !strings.HasPrefix(a, "--") {
-				positional = append(positional, a)
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "Unknown option %s\n", a)
+				os.Exit(2)
 			}
+			positional = append(positional, a)
 		}
 	}
 
@@ -106,12 +112,24 @@ func main() {
 		os.Exit(1)
 	}
 
-	if addMode {
-		runAddProvider(cfg.ProvidersFile, providers, cfg)
-		return
-	}
-	if removeMode {
-		runRemoveProvider(cfg.ProvidersFile, providers)
+	if addMode || removeMode {
+		lock, lockErr := config.LockState(cfg.ProvidersFile + ".lock")
+		online := errors.Is(lockErr, config.ErrInUse)
+		if lockErr != nil && !online {
+			log.Fatalf("lock providers: %v", lockErr)
+		}
+		if lock != nil {
+			defer lock.Close()
+		}
+		providers, err = config.LoadProviders(cfg.ProvidersFile)
+		if err != nil {
+			log.Fatalf("load providers: %v", err)
+		}
+		if addMode {
+			runAddProvider(cfg.ProvidersFile, providers, cfg, online)
+		} else {
+			runRemoveProvider(cfg.ProvidersFile, providers, cfg, online)
+		}
 		return
 	}
 
@@ -121,8 +139,12 @@ func main() {
 	}
 
 	// Create engine
+	client, err := checker.NewClient(cfg.TLSCAFiles, cfg.OutboundProxyURL)
+	if err != nil {
+		log.Fatalf("upstream client: %v", err)
+	}
 	engine := &checker.Engine{
-		Client:               checker.NewClient(cfg.SSLVerify),
+		Client:               client,
 		MaxConcurrency:       cfg.MaxConcurrency,
 		RequestInterval:      cfg.RequestInterval.Duration,
 		MaxModelsPerProvider: cfg.MaxModelsPerProvider,
@@ -131,7 +153,7 @@ func main() {
 	// Context with Ctrl+C handling
 	ctx, cancel := context.WithCancel(context.Background())
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
 		log.Println("Interrupt received, shutting down...")
@@ -146,6 +168,7 @@ func main() {
 		return
 	}
 
+	providers = slices.DeleteFunc(providers, func(p provider.Provider) bool { return p.Disabled })
 	// CLI modes below
 	if !runAll && !listOnly && len(positional) == 0 {
 		providers = selectProviders(providers)
@@ -163,18 +186,16 @@ func main() {
 		runListModels(ctx, engine, providers)
 		return
 	}
-	if verifyMode {
-		fmt.Println("--verify mode not yet implemented")
-		return
-	}
 	if fingerprint {
-		fmt.Println("--fingerprint mode not yet implemented")
+		for _, p := range providers {
+			for _, r := range engine.RunFingerprintAll(ctx, p, func(msg string) { tprint("%s", msg) }) {
+				fmt.Printf("%s/%s: %d/10 · %s\n", p.Name, r.Model, r.TotalScore, provider.AssessmentLabel(r.Verdict))
+			}
+		}
 		return
 	}
 
 	// Basic test mode (CLI)
-	fmt.Printf("Test: %s\n", checker.TestPrompt)
-	fmt.Printf("Expected: %d\n", checker.CorrectNum)
 
 	results := engine.RunBasicCheck(ctx, providers, func(msg string) { tprint("%s", msg) })
 
@@ -194,8 +215,29 @@ func main() {
 }
 
 func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine, providers []provider.Provider) {
+	// Acquire the listening address before touching the database of another
+	// running instance (startup recovery marks interrupted jobs).
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	var workers sync.WaitGroup
 	// Open SQLite
 	dbPath := filepath.Join(cfg.DataDir, "relay-monitor.db")
+	for _, lockPath := range []string{dbPath + ".lock", cfg.ProvidersFile + ".lock"} {
+		lock, err := config.LockState(lockPath)
+		if err != nil {
+			log.Fatalf("lock state %s: %v", lockPath, err)
+		}
+		defer lock.Close()
+	}
+	providers, err = config.LoadProviders(cfg.ProvidersFile)
+	if err != nil {
+		log.Fatalf("load providers: %v", err)
+	}
 	st, err := store.New(dbPath)
 	if err != nil {
 		log.Fatalf("open database: %v", err)
@@ -207,9 +249,8 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 	}
 
 	// Retention must run on a schedule, not only at startup: this is a
-	// long-lived process, and a startup-only cleanup lets check history and
-	// events grow unboundedly between restarts.
-	go func() {
+	// long-lived process, and check history grows between restarts.
+	workers.Go(func() {
 		ticker := time.NewTicker(24 * time.Hour)
 		defer ticker.Stop()
 		for {
@@ -222,15 +263,19 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 				}
 			}
 		}
-	}()
+	})
 
+	// Apply offline configuration edits before any persisted snapshot is routable.
+	for _, prov := range providers {
+		if _, err := st.BindProvider(prov.Name, prov); err != nil {
+			log.Fatalf("bind provider %q: %v", prov.Name, err)
+		}
+	}
 	// Create server
 	srv, err := server.New(cfg, st, engine, providers)
 	if err != nil {
 		log.Fatalf("create server: %v", err)
 	}
-	// Toast notifications disabled — user prefers checking dashboard manually
-	// srv.SetNotifier(notifier.New())
 
 	// Set up proxy if enabled
 	var p *proxy.Proxy
@@ -239,38 +284,16 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 		// Auto-generate API key if empty
 		if proxyCfg.APIKey == "" {
 			proxyCfg.APIKey = randomProxyKey()
-			log.Printf("Proxy API key (auto-generated, not persisted — set proxy.api_key in config.toml to pin it): %s", proxyCfg.APIKey)
+			keyPath := filepath.Join(cfg.DataDir, "proxy-api.key")
+			if err := writeSessionKey(keyPath, proxyCfg.APIKey); err != nil {
+				log.Fatalf("save generated proxy key: %v", err)
+			}
+			log.Printf("Generated proxy API key is available to the service owner in %s", keyPath)
 		}
 		p = proxy.New(&proxyCfg, engine.Client, st)
 		srv.SetProxy(p)
 
-		// Try to populate routing table from existing check data
-		results, _ := st.GetLatestResults()
-		dbProviders, _ := st.GetProviders()
-		if len(results) > 0 {
-			// Build fingerprint map for routing quality
-			fpRows, _ := st.GetLatestFingerprints()
-			var fpMap map[[2]string]proxy.FingerprintScore
-			if len(fpRows) > 0 {
-				fpMap = make(map[[2]string]proxy.FingerprintScore, len(fpRows))
-				for _, f := range fpRows {
-					fpMap[[2]string{f.ProviderName, f.Model}] = proxy.FingerprintScore{
-						TotalScore:  f.TotalScore,
-						ExpectedMin: f.ExpectedMin,
-						Verdict:     f.Verdict,
-					}
-				}
-			}
-			caps, _ := st.GetAllCapabilities()
-			p.RebuildTable(results, dbProviders, srv.ProvidersSnapshot(), fpMap, caps)
-			log.Printf("[proxy] routing table loaded: %d models", len(p.Table().Models()))
-		} else {
-			// No authoritative snapshot yet — run a full warmup so current_results starts from a real snapshot.
-			log.Printf("[proxy] no check data, running warmup check...")
-			go func() {
-				srv.RunCheckAndStore(ctx, srv.ProvidersSnapshot(), "warmup", checker.ModeFull)
-			}()
-		}
+		srv.LoadRoutingTable()
 		log.Printf("Proxy: http://%s/v1", cfg.Listen)
 	}
 
@@ -280,22 +303,56 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 	// so anything added, edited, disabled or deleted through the dashboard would
 	// never reach a scheduled check until the process restarted.
 	sched := scheduler.New(cfg.CheckInterval.Duration, func(sctx context.Context) {
-		srv.RunCheckAndStore(sctx, srv.ProvidersSnapshot(), "scheduled", checker.ModeFull)
+		if err := srv.ReloadProviders(); err != nil {
+			log.Printf("reload providers: %v", err)
+		}
+		mode := checker.ModeFull
+		if due, err := st.NeedsFullCheck(); err == nil && !due {
+			mode = checker.ModeQuick
+		}
+		srv.RunCheckAndStore(sctx, srv.ProvidersSnapshot(), "scheduled", mode)
 	})
 	srv.SetScheduler(sched)
 
 	// Start scheduler in background
-	go sched.Start(ctx)
-
-	// Start HTTP server (blocks until ctx cancelled)
-	if err := srv.Start(ctx); err != nil {
-		log.Fatalf("server: %v", err)
+	last, err := st.LastScheduledCheck()
+	if err != nil {
+		log.Printf("read last scheduled check: %v", err)
 	}
-
-	// Graceful shutdown: flush pending traces before DB closes
+	if n, err := st.CurrentResultsCount(); err != nil || n == 0 {
+		last = time.Time{}
+	}
+	workers.Go(func() { sched.Start(ctx, last) })
+	err = srv.Serve(ctx, listener)
+	stop()
+	srv.StopJobs()
+	workers.Wait()
 	if p != nil {
 		p.Traces().Stop()
 	}
+	if err != nil {
+		log.Printf("server: %v", err)
+	}
+
+}
+
+// Each generated key lasts for one process lifetime. Use a private replacement
+// file so restarting never exposes the new key through an old file's permissions.
+func writeSessionKey(path, key string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".proxy-key-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = fmt.Fprintln(f, key)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func filterByName(providers []provider.Provider, names []string) []provider.Provider {
@@ -327,7 +384,6 @@ Usage:
   relay-monitor serve            Start dashboard
   relay-monitor --all            CLI: test all providers
   relay-monitor --list           CLI: list models only
-  relay-monitor --verify         CLI: verify mode
   relay-monitor --fingerprint    CLI: fingerprint mode
   relay-monitor --add            Add a new provider
   relay-monitor --remove         Remove a provider
@@ -388,11 +444,19 @@ func runListModels(ctx context.Context, engine *checker.Engine, providers []prov
 	results := make([]listResult, len(providers))
 	var wg sync.WaitGroup
 
+	sem := make(chan struct{}, max(1, engine.MaxConcurrency))
 	for i, p := range providers {
 		wg.Add(1)
 		go func(i int, p provider.Provider) {
 			defer wg.Done()
-			models, err := engine.FetchModels(ctx, p.BaseURL, p.APIKey, p.ClientProfile())
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			providerCtx := provider.WithOutboundProxy(ctx, p.UseOutboundProxy)
+			models, err := engine.FetchModels(providerCtx, p.BaseURL, p.APIKey, p.ClientProfile())
 			r := listResult{name: p.Name}
 			if err != nil {
 				r.err = err.Error()
@@ -524,7 +588,41 @@ func printReport(results []*checker.ProviderResult) {
 	}
 }
 
-func runAddProvider(path string, providers []provider.Provider, cfg *config.AppConfig) {
+// Interactive CLI changes go through the live owner when the service is
+// running, so a stale file snapshot cannot undo a dashboard edit.
+func submitProviderChange(cfg *config.AppConfig, method, path string, form url.Values) error {
+	host, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil {
+		return err
+	}
+	if host == "" || net.ParseIP(host).IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	if host != "localhost" && !net.ParseIP(host).IsLoopback() {
+		return fmt.Errorf("manage this listener through its authenticated dashboard")
+	}
+	req, err := http.NewRequest(method, "http://"+net.JoinHostPort(host, port)+path, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if cfg.AdminPassword != "" {
+		req.SetBasicAuth("admin", cfg.AdminPassword)
+	}
+	client := &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("dashboard returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func runAddProvider(path string, providers []provider.Provider, cfg *config.AppConfig, online bool) {
 	fmt.Println("\n=== Add Provider ===")
 	name := prompt("Name: ")
 	if name == "" {
@@ -544,6 +642,16 @@ func runAddProvider(path string, providers []provider.Provider, cfg *config.AppC
 	fmtStr := prompt("API format (enter=chat, r=responses): ")
 	clientStr := prompt("Client mode (enter=generic, c=codex, cc=claude_code, a=CC/CX auto): ")
 
+	if !config.ValidBaseURL(baseURL) || !provider.ValidName(name) {
+		fmt.Fprintln(os.Stderr, "Invalid provider name or URL")
+		return
+	}
+	for _, p := range providers {
+		if strings.EqualFold(p.Name, name) || config.SameHost(p.BaseURL, baseURL) {
+			fmt.Fprintln(os.Stderr, "Duplicate provider name or host")
+			return
+		}
+	}
 	entry := provider.Provider{Name: name, BaseURL: baseURL, APIKey: apiKey}
 	if strings.HasPrefix(strings.ToLower(fmtStr), "r") {
 		entry.APIFormat = "responses"
@@ -557,8 +665,19 @@ func runAddProvider(path string, providers []provider.Provider, cfg *config.AppC
 		entry.ClientMode = provider.ClientModeAuto
 	}
 
+	if online {
+		if err := submitProviderChange(cfg, http.MethodPost, "/api/v1/providers", url.Values{"name": {entry.Name}, "base_url": {entry.BaseURL}, "api_key": {entry.APIKey}, "api_format": {entry.APIFormat}, "client_mode": {entry.ClientMode}}); err != nil {
+			log.Fatalf("add provider: %v", err)
+		}
+		fmt.Printf("Added %s\n", name)
+		return
+	}
 	fmt.Printf("Validating %s...\n", name)
-	engine := &checker.Engine{Client: checker.NewClient(cfg.SSLVerify)}
+	client, err := checker.NewClient(cfg.TLSCAFiles, cfg.OutboundProxyURL)
+	if err != nil {
+		log.Fatalf("upstream client: %v", err)
+	}
+	engine := &checker.Engine{Client: client}
 	models, err := engine.FetchModels(context.Background(), baseURL, apiKey, clientprofile.Config{Mode: entry.ClientMode})
 	if err != nil {
 		fmt.Printf("  %s\n", err)
@@ -579,7 +698,7 @@ func runAddProvider(path string, providers []provider.Provider, cfg *config.AppC
 	fmt.Printf("Added %s, total %d providers. Config: %s\n", name, len(providers), path)
 }
 
-func runRemoveProvider(path string, providers []provider.Provider) {
+func runRemoveProvider(path string, providers []provider.Provider, cfg *config.AppConfig, online bool) {
 	if len(providers) == 0 {
 		fmt.Println("No providers to remove.")
 		return
@@ -618,6 +737,15 @@ func runRemoveProvider(path string, providers []provider.Provider) {
 		return
 	}
 
+	if online {
+		for _, name := range names {
+			if err := submitProviderChange(cfg, http.MethodDelete, "/api/v1/providers/"+url.PathEscape(name), nil); err != nil {
+				log.Fatalf("delete %s: %v", name, err)
+			}
+		}
+		fmt.Printf("Removed %d providers\n", len(names))
+		return
+	}
 	var remaining []provider.Provider
 	for i, p := range providers {
 		if !toRemove[i] {

@@ -6,7 +6,7 @@
 </div>
 <div class="provider-grid" id="provider-grid">
     {{range .Providers}}
-    <a href="/provider/{{.Name}}" class="provider-card{{if .Pinned}} pinned{{end}}{{if .Disabled}} disabled{{end}}" data-name="{{.Name}}" data-url="{{.URL}}"{{if or .Disabled .RoutePaused}} style="opacity:0.5"{{end}}>
+    <a href="/provider/{{pathSegment .Name}}" class="provider-card{{if .Pinned}} pinned{{end}}{{if .Disabled}} disabled{{end}}" data-name="{{.Name}}" data-url="{{.URL}}"{{if or .Disabled .RoutePaused}} style="opacity:0.5"{{end}}>
         <div class="provider-card-header">
             {{if .Pinned}}<span class="pin-icon" title="已置顶">&#9733;</span>{{end}}
             {{if .Disabled}}<span style="font-size:0.7rem;color:var(--error);margin-right:4px" title="已禁用">&#9940;</span>{{else if .RoutePaused}}<span style="font-size:0.7rem;margin-right:4px" title="已停用路由（仍在巡检）">&#9208;</span>{{else}}<span class="status-dot status-{{.Status}}"></span>{{end}}
@@ -18,7 +18,7 @@
             <span><span class="stat-value">{{.ModelsOK}}/{{.ModelsTotal}}</span> 正确</span>
             <span>延迟 <span class="stat-value">{{if .AvgLatencyMs}}{{printf "%.1f" .AvgLatencyMs}}s{{else}}-{{end}}</span></span>
             <span>检测 <span class="stat-value{{if .CheckedWarn}} text-err{{end}}">{{.CheckedLabel}}{{if .CheckedWarn}} &#9888;{{end}}</span></span>
-            {{if .Balance}}<span>余额 <span class="stat-value">${{printf "%.2f" (quota2usd (deref .Balance))}}</span></span>{{else if .HasAccessToken}}<span class="text-err">余额获取失败</span>{{end}}
+            {{if .Balance}}<span title="{{if .LowBalance}}余额偏低 · {{end}}上次成功查询 {{relTime .BalanceUpdated}}">余额 <span class="stat-value{{if .LowBalance}} low-balance{{end}}">${{printf "%.2f" (deref .Balance)}}</span></span>{{end}}{{if and .HasAccessToken .BalanceError}}<span class="text-err">{{.BalanceError}}</span>{{end}}
         </div>
         <div style="display:flex;align-items:center;gap:8px;margin-top:4px">
             {{if .Note}}<span class="provider-note" style="flex:1">{{.Note}}</span>{{end}}
@@ -47,26 +47,4 @@ function filterProviders(q) {
     countEl.textContent = q ? shown + '/' + cards.length : '';
 }
 </script>
-
-{{if .Events}}
-<div class="mt-2">
-    <div class="section-header" style="display:flex;justify-content:space-between;align-items:center">
-        最近变更
-        <button class="btn btn-sm" hx-post="/api/v1/events/read" hx-swap="none" onclick="this.closest('.mt-2').querySelectorAll('.unread').forEach(e=>e.classList.remove('unread'));this.style.display='none'">全部已读</button>
-    </div>
-    <ul class="event-list">
-        {{range .Events}}
-        <li class="event-item{{if not .Read}} unread{{end}}">
-            <span class="event-dot type-{{.Type}}"></span>
-            <span class="event-time">{{.CreatedAt}}</span>
-            <span class="event-msg">
-                {{if .Provider}}<strong>{{.Provider}}</strong> {{end}}
-                {{if .Model}}[{{.Model}}] {{end}}
-                {{.Message}}
-            </span>
-        </li>
-        {{end}}
-    </ul>
-</div>
-{{end}}
 {{end}}

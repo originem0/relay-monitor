@@ -1,10 +1,69 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
+	"relay-monitor/internal/provider"
 	"testing"
 	"time"
 )
+
+func TestRetiredEventTableCompatibility(t *testing.T) {
+	for _, version := range []string{"fresh", "legacy"} {
+		t.Run(version, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "monitor.db")
+			if version == "legacy" {
+				db, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec(`CREATE TABLE events (provider TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+					INSERT INTO events(provider,created_at) VALUES ('demo',datetime('now')),('demo',datetime('now','-8 days'))`)
+				db.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			st, err := New(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			var exists bool
+			if err := st.db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='events')").Scan(&exists); err != nil || exists != (version == "legacy") {
+				t.Fatalf("events table exists=%v, err=%v", exists, err)
+			}
+			p := provider.Provider{Name: "demo", BaseURL: "https://demo.example/v1", APIKey: "test"}
+			id, err := st.BindProvider(p.Name, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Name = "renamed"
+			if _, err := st.BindProvider("demo", p); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Cleanup(7); err != nil {
+				t.Fatal(err)
+			}
+			if exists {
+				var count int
+				var name string
+				if err := st.db.QueryRow("SELECT COUNT(*),COALESCE(MAX(provider),'') FROM events").Scan(&count, &name); err != nil || count != 1 || name != p.Name {
+					t.Fatalf("retained history count=%d provider=%q err=%v", count, name, err)
+				}
+			}
+			if err := st.DeleteProvider(id); err != nil {
+				t.Fatal(err)
+			}
+			if exists {
+				var count int
+				if err := st.db.QueryRow("SELECT COUNT(*) FROM events").Scan(&count); err != nil || count != 0 {
+					t.Fatalf("remaining legacy rows=%d err=%v", count, err)
+				}
+			}
+		})
+	}
+}
 
 func TestApplyProviderCheckReplacesCurrentSnapshotButKeepsHistory(t *testing.T) {
 	st, err := New(filepath.Join(t.TempDir(), "relay-monitor.db"))
@@ -296,30 +355,6 @@ func TestApplyProviderCheckReplacesCorrectOnWrongAnswer(t *testing.T) {
 	}
 }
 
-func TestIsTransientError(t *testing.T) {
-	tests := []struct {
-		err  string
-		want bool
-	}{
-		{"Server error (503): Service temporarily unavailable", true},
-		{"Server error (502): Bad Gateway", true},
-		{"Rate limited (429): reduce request frequency", true},
-		{"Connection failed: dial tcp: lookup foo on 127.0.0.53:53", true},
-		{"HTTP 522: error code: 522", true},
-		{"got context deadline exceeded somewhere", true},
-		{"Auth failed (401): Invalid API key", false},
-		{"Permission denied (403): no access", false},
-		{"HTTP 400: Stream must be set to true", false},
-		{"models list empty", false},
-		{"", false},
-	}
-	for _, tt := range tests {
-		if got := IsTransientError(tt.err); got != tt.want {
-			t.Errorf("IsTransientError(%q) = %v, want %v", tt.err, got, tt.want)
-		}
-	}
-}
-
 // A persistent provider failure (clearCurrent=true) wipes the snapshot so a dead
 // station stops appearing as usable; a transient one (clearCurrent=false) keeps it.
 func TestApplyProviderCheckExClearsCurrentOnPersistentError(t *testing.T) {
@@ -431,5 +466,76 @@ func TestCleanupExpiresStaleCurrentResults(t *testing.T) {
 	}
 	if len(current) != 1 || current[0].Model != "fresh" {
 		t.Fatalf("stale row should be expired, kept = %+v", current)
+	}
+}
+
+func TestReopenAfterAuthoritativeClearPreservesEmptySnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "review.db")
+	st, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := st.UpsertProvider("site", "https://site.example/v1", "chat", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = st.InsertCheckRun("old", "full", "scheduled"); err != nil {
+		t.Fatal(err)
+	}
+	rows := []CheckResultInput{{Model: "m", Vendor: "Other", Status: "ok", Correct: true}}
+	if err = st.ApplyProviderCheckEx("old", pid, rows, time.Now().Add(-72*time.Hour), true, true, false, true, "ok", 100, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.FinishCheckRun("old", 1, 1, 1, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.ApplyProviderCheckEx("empty", pid, nil, time.Now(), true, true, false, true, "down", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if n, err := st.CurrentResultsCount(); err != nil || n != 0 {
+		t.Fatalf("old snapshot restored: rows %d, error %v", n, err)
+	}
+}
+
+func TestChangedAccountInvalidatesEvidenceAndKeepsHistory(t *testing.T) {
+	st, err := New(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "demo", BaseURL: "https://a.example/v1", APIKey: "test-old"}
+	pid, err := st.BindProvider(p.Name, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = st.ApplyProviderCheck("old", pid, []CheckResultInput{{Model: "m", Status: "ok", Correct: true}}, true, true, "ok", 100, ""); err != nil {
+		t.Fatal(err)
+	}
+	orig := p.EvidenceKey()
+	if err = st.RememberResponse("resp_old", ResponseOwner{pid, orig}); err != nil {
+		t.Fatal(err)
+	}
+	p.APIKey = "test-new"
+	if _, err = st.BindProvider(p.Name, p); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.CurrentResultsCount(); err != nil || n != 0 {
+		t.Fatalf("stale current results %d (%v)", n, err)
+	}
+	var history int
+	if err = st.db.QueryRow("SELECT COUNT(*) FROM check_results").Scan(&history); err != nil || history != 1 {
+		t.Fatal("historical evidence lost")
+	}
+	owner, ok, err := st.ResponseOwner("resp_old")
+	if err != nil || !ok || owner.EvidenceKey != orig || owner.EvidenceKey == p.EvidenceKey() {
+		t.Fatal("old conversation reassigned to new account")
 	}
 }

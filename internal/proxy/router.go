@@ -3,7 +3,9 @@ package proxy
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,21 +23,26 @@ const maxRoutableAge = 48 * time.Hour
 
 // ScoredProvider is a routing candidate with a computed score.
 type ScoredProvider struct {
-	ProviderID         int64
-	ProviderName       string
-	BaseURL            string
-	APIKey             string
-	APIFormat          string               // "chat" or "responses"
-	ClientProfile      clientprofile.Config `json:"-"` // Claude Messages providers are not routable here
-	Vendor             string
-	Score              float64
-	LatencyMs          int64
-	ChatStreaming      *bool
-	ChatToolUse        *bool
-	ResponsesBasic     *bool
-	ResponsesStreaming *bool
-	ResponsesToolUse   *bool
-	Breakdown          ScoreBreakdown // populated during Rebuild
+	ResponsesOptionalTools *bool
+	ProviderID             int64
+	ProviderName           string
+	BaseURL                string
+	EvidenceKey            string               `json:"-"`
+	APIKey                 string               `json:"-"`
+	APIFormat              string               // "chat" or "responses"
+	ClientProfile          clientprofile.Config `json:"-"` // Claude Messages providers are not routable here
+	UseOutboundProxy       bool                 `json:"-"`
+	Vendor                 string
+	Score                  float64
+	LatencyMs              int64
+	ChatStreaming          *bool
+	ChatToolUse            *bool
+	ResponsesBasic         *bool
+	ResponsesStreaming     *bool
+	ResponsesToolUse       *bool
+	ResponsesStreamTools   *bool
+	CheckedAt              time.Time
+	Breakdown              ScoreBreakdown // populated during Rebuild
 }
 
 type RequestRequirements struct {
@@ -86,34 +93,15 @@ func (rt *RoutingTable) Rebuild(
 	fingerprints map[[2]string]FingerprintScore,
 	capabilities map[int64]map[string]store.CapabilityRow,
 ) {
-	// Build lookup maps
-	keyByName := make(map[string]string)       // provider name → API key
-	priorityByName := make(map[string]float64) // provider name → priority multiplier
-	clientProfileByName := make(map[string]clientprofile.Config)
+	configByName := make(map[string]provider.Provider, len(memProviders))
 	for _, p := range memProviders {
-		// Disabled or route-paused providers are not routable — keep them out of
-		// the table entirely. Doing it here (rather than in callers) means every
-		// rebuild path, including main.go's startup load, excludes them.
-		if p.Disabled || p.RoutePaused {
-			continue
+		if !p.Disabled && !p.RoutePaused {
+			configByName[p.Name] = p
 		}
-		keyByName[p.Name] = p.APIKey
-		priorityByName[p.Name] = p.Priority
-		clientProfileByName[p.Name] = p.ClientProfile()
 	}
-	healthByID := make(map[int64]float64)
-	statusByID := make(map[int64]string)
-	formatByID := make(map[int64]string)
+	dbByID := make(map[int64]store.ProviderRow, len(dbProviders))
 	for _, p := range dbProviders {
-		healthByID[p.ID] = p.Health
-		statusByID[p.ID] = p.Status
-		formatByID[p.ID] = p.APIFormat
-	}
-
-	// Build URL lookup map (O(1) access, avoids O(N×M) scan in the result loop below)
-	urlByID := make(map[int64]string, len(dbProviders))
-	for _, dp := range dbProviders {
-		urlByID[dp.ID] = dp.BaseURL
+		dbByID[p.ID] = p
 	}
 
 	newModels := make(map[string][]ScoredProvider)
@@ -130,11 +118,12 @@ func (rt *RoutingTable) Rebuild(
 			continue
 		}
 
-		apiKey, ok := keyByName[r.ProviderName]
-		if !ok || apiKey == "" {
+		p, ok := configByName[r.ProviderName]
+		dp := dbByID[r.ProviderID]
+		if !ok || p.APIKey == "" || p.BaseURL == "" || dp.Name != p.Name || strings.TrimRight(p.BaseURL, "/") != strings.TrimRight(dp.BaseURL, "/") {
 			continue
 		}
-		profile := clientProfileByName[r.ProviderName]
+		profile := p.ClientProfile()
 		resolvedClientMode := profile.ModeFor(r.Model)
 		// The public proxy speaks OpenAI Chat/Responses. A Claude Code upstream
 		// requires Anthropic Messages conversion, so admitting it here would make
@@ -148,11 +137,11 @@ func (rt *RoutingTable) Rebuild(
 		// NOT as a hard gate. A provider with health=40% gets a lower score
 		// but its individually-correct models still enter the routing table.
 		latencyScore := 1.0 - clamp(float64(r.LatencyMs)/30000.0, 0, 1)
-		healthScore := healthByID[r.ProviderID] / 100.0
+		healthScore := dp.Health / 100.0
 
 		// Providers in error/down state get an additional penalty but are not excluded.
 		// This keeps their correct models routable at reduced priority.
-		pStatus := statusByID[r.ProviderID]
+		pStatus := dp.Status
 		providerPenalty := 1.0
 		if pStatus == "error" {
 			providerPenalty = 0.3
@@ -161,50 +150,48 @@ func (rt *RoutingTable) Rebuild(
 		} else if pStatus == "degraded" {
 			providerPenalty = 0.8
 		}
-		fpScore := 0.5 // default when no fingerprint data
+		fpScore := 0.0
 		fpVerdict := ""
 		fpKey := [2]string{r.ProviderName, r.Model}
-		if fp, ok := fingerprints[fpKey]; ok {
+		if fp, ok := fingerprints[fpKey]; ok && !strings.HasPrefix(fp.Verdict, "NETWORK") {
 			fpScore = clamp(float64(fp.TotalScore)/10.0, 0, 1)
 			fpVerdict = fp.Verdict
 			// Penalize suspected/fake heavily
 			if fp.Verdict == "LIKELY FAKE" || fp.Verdict == "FAIL" {
 				fpScore = 0
-			} else if fp.Verdict == "SUSPECTED" || fp.Verdict == "MISMATCH" {
+			} else if strings.Contains(fp.Verdict, "SUSPECTED") || strings.Contains(fp.Verdict, "MISMATCH") {
 				fpScore *= 0.3
 			}
 		}
 		baseScore := 0.4*latencyScore + 0.3*healthScore + 0.3*fpScore
+		if fpVerdict == "" {
+			baseScore = (0.4*latencyScore + 0.3*healthScore) / 0.7
+		}
 		score := baseScore
 
 		// Manual priority boost (default 1.0, set >1 to prioritize)
-		priMul := priorityByName[r.ProviderName]
+		priMul := p.Priority
 		if priMul <= 0 {
 			priMul = 1.0
 		}
 		score *= priMul
 		score *= providerPenalty
 
-		baseURL, ok2 := urlByID[r.ProviderID]
-		if !ok2 || baseURL == "" {
-			// Provider exists in check results but not in DB — stale record, skip
-			continue
-		}
-
-		effectiveFormat := formatByID[r.ProviderID]
+		effectiveFormat := dp.APIFormat
 		if resolvedClientMode == provider.ClientModeCodex {
 			effectiveFormat = "responses"
 		}
 		sp := ScoredProvider{
-			ProviderID:    r.ProviderID,
-			ProviderName:  r.ProviderName,
-			BaseURL:       baseURL,
-			APIKey:        apiKey,
-			APIFormat:     effectiveFormat,
-			ClientProfile: profile.WithMode(resolvedClientMode),
-			Vendor:        r.Vendor,
-			Score:         score,
-			LatencyMs:     r.LatencyMs,
+			ProviderID: r.ProviderID, EvidenceKey: p.EvidenceKey(),
+			ProviderName: r.ProviderName,
+			BaseURL:      p.BaseURL, CheckedAt: r.CheckedAt,
+			APIKey:           p.APIKey,
+			APIFormat:        effectiveFormat,
+			ClientProfile:    profile.WithMode(resolvedClientMode),
+			UseOutboundProxy: p.UseOutboundProxy,
+			Vendor:           r.Vendor,
+			Score:            score,
+			LatencyMs:        r.LatencyMs,
 			Breakdown: ScoreBreakdown{
 				LatencyScore:       latencyScore,
 				HealthScore:        healthScore,
@@ -216,11 +203,21 @@ func (rt *RoutingTable) Rebuild(
 		}
 		if caps, ok := capabilities[r.ProviderID]; ok {
 			if cap, ok := caps[r.Model]; ok {
-				sp.ChatStreaming = cap.Streaming
-				sp.ChatToolUse = cap.ToolUse
-				sp.ResponsesBasic = cap.ResponsesBasic
-				sp.ResponsesStreaming = cap.ResponsesStreaming
-				sp.ResponsesToolUse = cap.ResponsesToolUse
+				if cap.ChatTestedAt.Valid && time.Since(cap.ChatTestedAt.Time) <= maxRoutableAge {
+					sp.ChatStreaming = cap.Streaming
+					sp.ChatToolUse = cap.ToolUse
+				}
+				if cap.ResponsesTestedAt.Valid && time.Since(cap.ResponsesTestedAt.Time) <= maxRoutableAge {
+					sp.ResponsesBasic = cap.ResponsesBasic
+					sp.ResponsesStreaming = cap.ResponsesStreaming
+					sp.ResponsesToolUse = cap.ResponsesToolUse
+				}
+				if cap.ResponsesOptionalToolsAt.Valid && time.Since(cap.ResponsesOptionalToolsAt.Time) <= maxRoutableAge {
+					sp.ResponsesOptionalTools = cap.ResponsesOptionalTools
+				}
+				if cap.ResponsesStreamToolsAt.Valid && time.Since(cap.ResponsesStreamToolsAt.Time) <= maxRoutableAge {
+					sp.ResponsesStreamTools = cap.ResponsesStreamTools
+				}
 			}
 		}
 
@@ -247,51 +244,23 @@ func (rt *RoutingTable) Select(model, apiFormat string, req RequestRequirements,
 		return nil
 	}
 
-	// candidates already arrive sorted by (matchRank asc, score desc) from
-	// rankedCandidates — no need to re-sort here.
-	bestRank := candidates[0].matchRank
-	var top []ScoredProvider
-	for _, candidate := range candidates {
-		if candidate.matchRank != bestRank {
-			break
-		}
-		top = append(top, candidate.ScoredProvider)
-		if len(top) == 3 {
-			break
-		}
-	}
-
-	primary := weightedSelect(top)
-
-	// Build result: primary first, then others in score order
-	result := []ScoredProvider{primary}
-	for _, candidate := range candidates {
-		if candidate.ProviderID != primary.ProviderID {
-			result = append(result, candidate.ScoredProvider)
-		}
-	}
-	return result
+	return orderCandidates(candidates)
 }
 
 func (rt *RoutingTable) DebugSelection(model, apiFormat string, req RequestRequirements, stats *Stats, breakers *Breakers) []DebugCandidate {
-	candidates, _ := rt.rankedCandidates(model, apiFormat, req, stats, breakers, nil)
+	candidates, entries, _, _ := rt.SelectWithExplanation(model, apiFormat, req, stats, breakers)
 	out := make([]DebugCandidate, len(candidates))
-	for i, candidate := range candidates {
-		debug := DebugCandidate{
-			ScoredProvider: candidate.ScoredProvider,
-			MatchRank:      candidate.matchRank,
-			BreakerState:   BreakerHealthy,
-		}
+	for i, c := range candidates {
+		debug := DebugCandidate{ScoredProvider: c, MatchRank: entries[i].MatchRank}
+		key := routeKey{c.ProviderID, model, apiFormat}
 		if breakers != nil {
-			debug.BreakerState = breakers.GetState(candidate.ProviderID, model)
+			debug.BreakerState = breakers.GetState(key)
 		}
 		if stats != nil {
-			if snap, ok := stats.snapshot(candidate.ProviderID, model); ok {
+			if snap, ok := stats.snapshot(key); ok {
 				debug.Requests = snap.Requests
 				debug.Errors = snap.Errors
-				if snap.Requests > 0 {
-					debug.ErrorRate = float64(snap.Errors) / float64(snap.Requests)
-				}
+				debug.ErrorRate = float64(snap.Errors) / float64(snap.Requests)
 			}
 		}
 		out[i] = debug
@@ -304,7 +273,22 @@ func applyRequestRequirements(sp ScoredProvider, requestFormat string, req Reque
 	matchRank := 0
 
 	if requestFormat == "responses" {
+		if req.NeedsStreaming && req.NeedsTools {
+			joint := sp.ResponsesOptionalTools
+			if req.NeedsToolCall {
+				joint = sp.ResponsesStreamTools
+			}
+			if joint != nil {
+				return sp, 0, *joint
+			}
+			// Non-stream tool use is a different wire shape. Keep a joint
+			// candidate exploratory until that precise combination is measured.
+			toolUse = nil
+		}
 		switch {
+		case req.NeedsStreaming && streaming != nil && *streaming:
+			// Some providers support only streamed Responses.
+
 		case basic != nil && !*basic:
 			return sp, 0, false
 		case basic != nil && *basic:
@@ -354,8 +338,8 @@ func capabilitiesForRequest(sp ScoredProvider, requestFormat string) (toolUse, s
 
 // applyErrorPenalty adjusts a provider's score based on live proxy error rate.
 // Minimum 5 requests before penalty kicks in (avoid penalizing on noise).
-func applyErrorPenalty(sp ScoredProvider, model string, stats *Stats) float64 {
-	snap, ok := stats.snapshot(sp.ProviderID, model)
+func applyErrorPenalty(sp ScoredProvider, model, apiFormat string, stats *Stats) float64 {
+	snap, ok := stats.snapshot(routeKey{sp.ProviderID, model, apiFormat})
 	if !ok || snap.Requests < 5 {
 		return sp.Score
 	}
@@ -367,6 +351,10 @@ func applyErrorPenalty(sp ScoredProvider, model string, stats *Stats) float64 {
 // selectionExplanation collects filtering reasons when non-nil.
 type selectionExplanation struct {
 	Filtered []FilteredEntry
+}
+
+func (sp ScoredProvider) expired() bool {
+	return !sp.CheckedAt.IsZero() && time.Since(sp.CheckedAt) > maxRoutableAge
 }
 
 func (rt *RoutingTable) rankedCandidates(model, apiFormat string, req RequestRequirements, stats *Stats, breakers *Breakers, explain *selectionExplanation) ([]rankedCandidate, *rankedCandidate) {
@@ -381,6 +369,9 @@ func (rt *RoutingTable) rankedCandidates(model, apiFormat string, req RequestReq
 	var candidates []rankedCandidate
 	var bestOpen *rankedCandidate // highest-scoring open-breaker candidate, kept as a forced-probe fallback
 	for _, sp := range all {
+		if sp.expired() {
+			continue
+		}
 		if !matchFormat(sp.APIFormat, apiFormat) {
 			if explain != nil {
 				explain.Filtered = append(explain.Filtered, FilteredEntry{
@@ -403,7 +394,7 @@ func (rt *RoutingTable) rankedCandidates(model, apiFormat string, req RequestReq
 			continue
 		}
 		if breakers != nil {
-			state := breakers.GetState(sp.ProviderID, model)
+			state := breakers.GetState(routeKey{sp.ProviderID, model, apiFormat})
 			switch state {
 			case BreakerOpen:
 				if explain != nil {
@@ -429,7 +420,7 @@ func (rt *RoutingTable) rankedCandidates(model, apiFormat string, req RequestReq
 			}
 		}
 		if stats != nil {
-			adjusted.Score = applyErrorPenalty(adjusted, model, stats)
+			adjusted.Score = applyErrorPenalty(adjusted, model, apiFormat, stats)
 		}
 		candidates = append(candidates, rankedCandidate{
 			ScoredProvider: adjusted,
@@ -471,8 +462,10 @@ func (rt *RoutingTable) Models() []string {
 	defer rt.mu.RUnlock()
 
 	models := make([]string, 0, len(rt.models))
-	for m := range rt.models {
-		models = append(models, m)
+	for m, candidates := range rt.models {
+		if slices.ContainsFunc(candidates, func(sp ScoredProvider) bool { return !sp.expired() }) {
+			models = append(models, m)
+		}
 	}
 	sort.Strings(models)
 	return models
@@ -491,7 +484,11 @@ func (rt *RoutingTable) ModelProviderCount() map[string]int {
 	defer rt.mu.RUnlock()
 	counts := make(map[string]int, len(rt.models))
 	for m, providers := range rt.models {
-		counts[m] = len(providers)
+		for _, sp := range providers {
+			if !sp.expired() {
+				counts[m]++
+			}
+		}
 	}
 	return counts
 }
@@ -504,7 +501,7 @@ func (rt *RoutingTable) ProviderModelCount() map[int64]int {
 	for _, providers := range rt.models {
 		seen := make(map[int64]bool)
 		for _, sp := range providers {
-			if !seen[sp.ProviderID] {
+			if !sp.expired() && !seen[sp.ProviderID] {
 				counts[sp.ProviderID]++
 				seen[sp.ProviderID] = true
 			}
@@ -529,10 +526,11 @@ func (rt *RoutingTable) ModelCatalog() []ModelInfo {
 
 	catalog := make([]ModelInfo, 0, len(rt.models))
 	for model, providers := range rt.models {
+		providers = slices.DeleteFunc(slices.Clone(providers), func(sp ScoredProvider) bool { return sp.expired() })
 		if len(providers) == 0 {
 			continue
 		}
-		best := providers[0] // already sorted by score desc
+		best := providers[0]
 		catalog = append(catalog, ModelInfo{
 			Model:        model,
 			Vendor:       best.Vendor,
@@ -618,7 +616,7 @@ func (rt *RoutingTable) SelectWithExplanation(model, apiFormat string, req Reque
 	for _, c := range candidates {
 		state := BreakerHealthy
 		if breakers != nil {
-			state = breakers.GetState(c.ProviderID, model)
+			state = breakers.GetState(routeKey{c.ProviderID, model, apiFormat})
 		}
 		candidateEntries = append(candidateEntries, CandidateEntry{
 			ProviderID:   c.ProviderID,
@@ -637,7 +635,7 @@ func (rt *RoutingTable) SelectWithExplanation(model, apiFormat string, req Reque
 		if bestOpen != nil {
 			state := BreakerOpen
 			if breakers != nil {
-				state = breakers.GetState(bestOpen.ProviderID, model)
+				state = breakers.GetState(routeKey{bestOpen.ProviderID, model, apiFormat})
 			}
 			entry := CandidateEntry{
 				ProviderID:   bestOpen.ProviderID,
@@ -652,8 +650,14 @@ func (rt *RoutingTable) SelectWithExplanation(model, apiFormat string, req Reque
 		return nil, candidateEntries, explain.Filtered, false
 	}
 
-	// Same selection logic as Select. candidates are already sorted by
-	// (matchRank asc, score desc) from rankedCandidates.
+	ordered := orderCandidates(candidates)
+	sort.SliceStable(candidateEntries, func(i, j int) bool {
+		return candidateEntries[i].ProviderID == ordered[0].ProviderID && candidateEntries[j].ProviderID != ordered[0].ProviderID
+	})
+	return ordered, candidateEntries, explain.Filtered, false
+}
+
+func orderCandidates(candidates []rankedCandidate) []ScoredProvider {
 	bestRank := candidates[0].matchRank
 	var top []ScoredProvider
 	for _, candidate := range candidates {
@@ -673,23 +677,24 @@ func (rt *RoutingTable) SelectWithExplanation(model, apiFormat string, req Reque
 			result = append(result, candidate.ScoredProvider)
 		}
 	}
-	return result, candidateEntries, explain.Filtered, false
+	return result
 }
 
 // RoutingExplanation is the full explanation for a routing decision.
 type RoutingExplanation struct {
-	Model      string           `json:"model"`
-	Endpoint   string           `json:"endpoint"`
-	Stream     bool             `json:"stream"`
-	Tools      bool             `json:"tools"`
-	Candidates []CandidateEntry `json:"candidates"`
-	Filtered   []FilteredEntry  `json:"filtered"`
+	ForcedProbe bool             `json:"forced_probe"`
+	Model       string           `json:"model"`
+	Endpoint    string           `json:"endpoint"`
+	Stream      bool             `json:"stream"`
+	Tools       bool             `json:"tools"`
+	Candidates  []CandidateEntry `json:"candidates"`
+	Filtered    []FilteredEntry  `json:"filtered"`
 }
 
 // Explain returns a detailed explanation of the routing decision for a model+shape.
 func (rt *RoutingTable) Explain(model, apiFormat string, req RequestRequirements, stats *Stats, breakers *Breakers) *RoutingExplanation {
-	_, candidates, filtered, _ := rt.SelectWithExplanation(model, apiFormat, req, stats, breakers)
-	return &RoutingExplanation{
+	_, candidates, filtered, forced := rt.SelectWithExplanation(model, apiFormat, req, stats, breakers)
+	return &RoutingExplanation{ForcedProbe: forced,
 		Model:      model,
 		Endpoint:   apiFormat,
 		Stream:     req.NeedsStreaming,

@@ -14,7 +14,8 @@
         <div class="navbar-links">
             <a href="/">总览</a>
             <a href="/models">模型</a>
-            <a href="/fingerprint">指纹</a>
+            <a href="/checks/latest">最近检测</a>
+            <a href="/fingerprint">能力回归</a>
             <a href="/proxy">Proxy</a>
         </div>
         <div class="navbar-right">
@@ -40,9 +41,6 @@
                 hx-swap="none">
             快速检测
         </button>
-        {{if gt .UnreadEvents 0}}
-            <span class="unread-badge">{{.UnreadEvents}} 条未读变更</span>
-        {{end}}
     </div>
 
     <!-- Live task panel, hidden by default -->
@@ -65,6 +63,8 @@
     var taskSummary = document.getElementById('task-summary');
     var statusText = document.getElementById('status-text');
     var reloadTimer = null;
+    var dirty = false;
+    document.addEventListener('input', function(e) { if (e.target.closest('form')) dirty = true; });
 
     // Highlight active nav link
     var path = location.pathname;
@@ -85,6 +85,12 @@
     function connectSSE() {
         var es = new EventSource('/api/v1/sse');
 
+        es.onopen = function() {
+            fetch('/api/v1/status').then(function(r){return r.json();}).then(function(s){
+                if (s.checking) {panel.style.display='block';statusText.textContent='检测中';}
+                else {panel.style.display='none';statusText.textContent='上次检测 '+(s.last_check==='00:00:00'?'尚无记录':s.last_check);}
+            }).catch(function(){});
+        };
         es.addEventListener('check_started', function(e) {
             panel.style.display = 'block';
             taskLog.innerHTML = '';
@@ -111,7 +117,7 @@
             // alone cannot convey.
             statusText.innerHTML = '<span style="color:var(--accent)">&#9679; ' + escapeSSE(e.data) + '</span>';
             if (reloadTimer) clearTimeout(reloadTimer);
-            reloadTimer = setTimeout(function() { location.reload(); }, 1500);
+            if (!dirty) reloadTimer = setTimeout(function() { if (!dirty) location.reload(); }, 1500);
         });
 
         es.onerror = function() {

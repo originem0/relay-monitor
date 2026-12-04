@@ -1,0 +1,11 @@
+{{template "layout.html" .}}
+{{define "content"}}
+<h1>巡检结果</h1>
+<p>{{.Run.Mode}} · {{.Run.Status}} · {{.Run.StartedAt.Format "2006-01-02 15:04:05 MST"}}</p>
+<p>{{.Run.Summary}}</p>
+{{if eq .Run.Status "running"}}<button class="btn" hx-delete="/api/v1/check/runs/{{.Run.ID}}" hx-swap="none">取消本次任务</button>{{end}}
+{{if eq .Run.Mode "fingerprint"}}<p><a href="/fingerprint">查看能力回归结果</a></p>{{else}}
+{{$roundTrip := or (eq .Run.Mode "responses_tool_roundtrip_auto") (eq .Run.Mode "responses_tool_roundtrip_required")}}
+<table><thead><tr><th>站点</th><th>模型</th><th>检测</th><th>总耗时</th>{{if $roundTrip}}<th>分轮耗时</th>{{end}}</tr></thead>
+<tbody>{{range .RunResults}}<tr><td>{{.ProviderName}}</td><td>{{.Model}}</td><td>{{if .Correct}}通过{{else if .ErrorMsg}}{{if eq .Status "unknown"}}待验证 · {{end}}{{.ErrorMsg}}{{else}}答案不符{{end}}</td><td>{{.LatencyMs}} ms</td>{{if $roundTrip}}<td>{{.Answer}}</td>{{end}}</tr>{{end}}</tbody></table>
+{{end}}{{end}}

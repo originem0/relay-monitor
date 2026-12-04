@@ -9,12 +9,9 @@ import (
 
 var numRe = regexp.MustCompile(`-?\d+\.?\d*`)
 
-// CheckNum extracts numbers from text and returns true if any match expected
-// within tolerance. Port of Python _check_num (lines 329-345):
-//  1. Try whole text (stripped, dollar-sign stripped) as a float.
-//  2. Regex-find all numbers and check each.
+// CheckNum compares the numerical answer to the expected value.
 func CheckNum(text string, expected float64, tol float64) bool {
-	if text == "" || strings.HasPrefix(text, "[") {
+	if text == "" || strings.HasPrefix(strings.TrimSpace(text), "[") {
 		return false
 	}
 	clean := strings.TrimSpace(text)
@@ -22,17 +19,15 @@ func CheckNum(text string, expected float64, tol float64) bool {
 	clean = strings.TrimSpace(clean)
 
 	if v, err := strconv.ParseFloat(clean, 64); err == nil {
-		if math.Abs(v-expected) < tol {
-			return true
-		}
+		return math.Abs(v-expected) < tol
 	}
 
-	for _, m := range numRe.FindAllString(text, -1) {
-		if v, err := strconv.ParseFloat(m, 64); err == nil {
-			if math.Abs(v-expected) < tol {
-				return true
-			}
-		}
+	// In an explanation the final numerical answer takes precedence over
+	// intermediate values, including a value the model explicitly rejects.
+	numbers := numRe.FindAllString(clean, -1)
+	if len(numbers) == 0 {
+		return false
 	}
-	return false
+	v, err := strconv.ParseFloat(numbers[len(numbers)-1], 64)
+	return err == nil && math.Abs(v-expected) < tol
 }

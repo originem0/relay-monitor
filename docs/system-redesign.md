@@ -1,5 +1,18 @@
 # Relay Monitor 系统重设计
 
+本文保留早期设计的诊断、目标和接口草案。当前操作与配置见 [README](../README.md)，当前 HTTP 路由和 SQLite 结构分别见 [服务端注册](../internal/server/server.go)与[存储定义](../internal/store/schema.sql)。
+
+## 当前实现对照
+
+| 设计范围 | 当前入口与行为 |
+| --- | --- |
+| 站点管理 | 详情页支持编辑配置、按需读取凭据和切换出站方式。变更上游地址、凭据、客户端模式或出站方式后重新验证选路证据。 |
+| 检测任务 | 使用 `check_runs` 和 `/checks/{run_id}` 展示运行状态与逐模型结果。快速巡检写入历史，已采纳的全量结果更新 `current_results`。 |
+| 模型能力 | 模型页可以触发单轮 Responses 流式探测，或执行两轮工具往返。可选工具与强制工具使用各自的单轮能力记录。 |
+| 请求选路 | `/proxy` 提供请求轨迹，`POST /api/v1/routing/explain` 给出候选与过滤原因。带 `previous_response_id` 的会话按已保存归属继续处理。 |
+
+## 原始设计背景
+
 这不是“把几个页面补全”或者“把几个 bug 修掉”的问题。`relay-monitor` 现在同时承担四个角色：
 
 1. 站点资产台账

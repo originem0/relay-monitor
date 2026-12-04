@@ -3,6 +3,7 @@ package checker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -24,6 +25,8 @@ type Engine struct {
 	// round, see provider.SelectTracked — so the snapshot stays complete for
 	// what it tracks instead of decaying under the 48h staleness sweep.
 	MaxModelsPerProvider int
+	Demand               map[string]provider.ModelDemand
+	ProviderContext      func(context.Context, provider.Provider) (context.Context, context.CancelFunc)
 }
 
 // CheckMode controls what gets tested.
@@ -36,6 +39,20 @@ const (
 	ModeFull
 )
 
+// CatalogError carries the authority of a failed discovery independently of its
+// diagnostic text. Only a confirmed removal or denial can invalidate a snapshot.
+type CatalogError struct {
+	Reason string
+	Clear  bool
+}
+
+func (e *CatalogError) Error() string { return e.Reason }
+
+func clearsCatalog(err error) bool {
+	var e *CatalogError
+	return errors.As(err, &e) && e.Clear
+}
+
 // FetchModels discovers available models via /v1/models.
 // Retries up to 3 times, but not for 401/403/404.
 func (e *Engine) FetchModels(ctx context.Context, baseURL, apiKey string, profile clientprofile.Config) ([]string, error) {
@@ -45,7 +62,8 @@ func (e *Engine) FetchModels(ctx context.Context, baseURL, apiKey string, profil
 		// family before per-model protocol selection even runs.
 		seen := make(map[string]bool)
 		var merged []string
-		var errors []string
+		var failures []string
+		allPersistent := true
 		type catalogResult struct {
 			mode   string
 			models []string
@@ -61,7 +79,8 @@ func (e *Engine) FetchModels(ctx context.Context, baseURL, apiKey string, profil
 		for range 2 {
 			result := <-results
 			if result.err != nil {
-				errors = append(errors, result.mode+": "+result.err.Error())
+				failures = append(failures, result.mode+": "+result.err.Error())
+				allPersistent = allPersistent && clearsCatalog(result.err)
 				continue
 			}
 			for _, model := range result.models {
@@ -71,11 +90,12 @@ func (e *Engine) FetchModels(ctx context.Context, baseURL, apiKey string, profil
 				}
 			}
 		}
-		if len(merged) > 0 {
-			sort.Strings(merged)
-			return merged, nil
+		sort.Strings(merged)
+		if len(failures) > 0 {
+			sort.Strings(failures)
+			return merged, &CatalogError{Reason: strings.Join(failures, "; "), Clear: len(failures) == 2 && allPersistent}
 		}
-		return nil, fmt.Errorf("fetch models with CLI profiles failed: %s", strings.Join(errors, "; "))
+		return merged, nil
 	}
 	return e.fetchModels(ctx, baseURL, apiKey, profile)
 }
@@ -130,11 +150,19 @@ func (e *Engine) fetchModels(ctx context.Context, baseURL, apiKey string, profil
 				return nil, fmt.Errorf("parse models JSON: %w", err)
 			}
 			if len(data.Data) == 0 {
-				return nil, fmt.Errorf("models list empty")
+				return nil, &CatalogError{Reason: "models list empty", Clear: true}
 			}
-			models := make([]string, len(data.Data))
-			for i, m := range data.Data {
-				models[i] = m.ID
+			models := make([]string, 0, len(data.Data))
+			seen := make(map[string]bool)
+			for _, m := range data.Data {
+				id := strings.TrimSpace(m.ID)
+				if id != "" && !seen[id] {
+					models = append(models, id)
+					seen[id] = true
+				}
+			}
+			if len(models) == 0 {
+				return nil, &CatalogError{Reason: "catalog has no valid model IDs"}
 			}
 			sort.Strings(models)
 			return models, nil
@@ -142,13 +170,26 @@ func (e *Engine) fetchModels(ctx context.Context, baseURL, apiKey string, profil
 
 		lastErr = DiagnoseError(resp.StatusCode, string(body), apiKey)
 		if noRetry[resp.StatusCode] {
-			break
+			return nil, &CatalogError{Reason: lastErr, Clear: true}
 		}
 		if attempt < 2 {
-			time.Sleep(2 * time.Second)
+			if !waitInterval(ctx, 2*time.Second) {
+				return nil, ctx.Err()
+			}
 		}
 	}
 	return nil, fmt.Errorf("%s", lastErr)
+}
+
+func waitInterval(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // TestModel runs the basic test on a single model.
@@ -172,11 +213,15 @@ func (e *Engine) TestModel(ctx context.Context, baseURL, apiKey, modelID, apiFor
 		}
 	}
 
-	r, _ := Chat(ctx, e.Client, baseURL, apiKey, modelID, q.Prompt, ChatOptions{
+	r, chatErr := Chat(ctx, e.Client, baseURL, apiKey, modelID, q.Prompt, ChatOptions{
 		APIFormat: effectiveFormat,
 		Profile:   profile.WithMode(resolvedMode),
 		MaxTokens: 200,
 	})
+
+	if chatErr != nil {
+		return &TestResult{Model: modelID, Vendor: provider.IdentifyVendor(modelID), Status: "error", Error: chatErr.Error()}
+	}
 
 	// If failed, try the other format. 404 is included so a model that's gone on
 	// the preferred wire format (e.g. responses) still gets checked on the other
@@ -192,8 +237,19 @@ func (e *Engine) TestModel(ctx context.Context, baseURL, apiKey, modelID, apiFor
 			Profile:   profile.WithMode(resolvedMode),
 			MaxTokens: 200,
 		})
-		if r2.OK {
+		if r2 != nil && r2.OK {
 			r = r2
+		}
+	}
+
+	// Some providers support only streaming Responses. Verify the same question
+	// through that wire format before excluding a requested model.
+	if !r.OK && (r.Code == 400 || r.Code == 404 || r.Code == 422) && resolvedMode != provider.ClientModeClaudeCode &&
+		(e.Demand[modelID].Responses > 0 || effectiveFormat == "responses") {
+		start := time.Now()
+		sample, ok := responsesSample(ctx, e.Client, baseURL, apiKey, modelID, q.Prompt, profile, withoutTools)
+		if ok != nil && *ok && sample != nil && sample.text.Len() > 0 {
+			r = &ChatResponse{OK: true, Content: sample.text.String(), Elapsed: time.Since(start), Code: 200}
 		}
 	}
 
@@ -219,6 +275,7 @@ func (e *Engine) TestModel(ctx context.Context, baseURL, apiKey, modelID, apiFor
 // TestProvider tests models on a single provider sequentially.
 // In ModeQuick, only tests flagship models (one per vendor).
 func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode CheckMode, logFn func(string)) *ProviderResult {
+	ctx = provider.WithOutboundProxy(ctx, p.UseOutboundProxy)
 	result := &ProviderResult{
 		Provider: p.Name,
 		BaseURL:  p.BaseURL,
@@ -227,8 +284,11 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 	allModels, err := e.FetchModels(ctx, p.BaseURL, p.APIKey, p.ClientProfile())
 	if err != nil {
 		result.Error = err.Error()
+		result.ClearSnapshot = clearsCatalog(err)
 		logFn(fmt.Sprintf("%s: %s", p.Name, err))
-		return result
+		if len(allModels) == 0 {
+			return result
+		}
 	}
 
 	// Filter non-chat models
@@ -240,25 +300,44 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 	}
 	result.ModelsFound = len(filtered)
 
-	// In quick mode, only test flagships
-	models := filtered
-	if mode == ModeQuick {
-		flagships := provider.PickFlagships(filtered)
-		models = make([]string, 0, len(flagships))
-		for _, m := range flagships {
+	// Preserve active models under the cap, then distribute the remaining budget
+	// across vendors. With no traffic or watch list, quick checks use flagships.
+	var active, cold []string
+	for _, model := range filtered {
+		d := e.Demand[model]
+		if d.Requests > 0 || d.Watched {
+			active = append(active, model)
+		} else {
+			cold = append(cold, model)
+		}
+	}
+	sort.Slice(active, func(i, j int) bool {
+		a, b := e.Demand[active[i]], e.Demand[active[j]]
+		if a.Watched != b.Watched {
+			return a.Watched
+		}
+		if a.Requests != b.Requests {
+			return a.Requests > b.Requests
+		}
+		return active[i] < active[j]
+	})
+	models := active
+	if mode == ModeFull {
+		if e.MaxModelsPerProvider == 0 || len(active)+len(cold) <= e.MaxModelsPerProvider {
+			models = append(models, cold...)
+		} else if len(active) < e.MaxModelsPerProvider {
+			models = append(models, provider.SelectTracked(cold, e.MaxModelsPerProvider-len(active))...)
+		}
+	} else if len(e.Demand) == 0 {
+		for _, m := range provider.PickFlagships(cold) {
 			models = append(models, m)
 		}
 		sort.Strings(models)
 	}
-
-	// Bound how hard a single station gets hit per run. One relay advertising
-	// hundreds of models otherwise dominates the whole check — and it is usually
-	// the low-quality catalogs that are longest.
-	capped := false
 	if e.MaxModelsPerProvider > 0 && len(models) > e.MaxModelsPerProvider {
-		models = provider.SelectTracked(models, e.MaxModelsPerProvider)
-		capped = true
+		models = models[:e.MaxModelsPerProvider]
 	}
+	capped := mode == ModeFull && len(models) < len(filtered)
 
 	// ModelsPlanned, not ModelsFound, is what snapshot authority is judged
 	// against: a capped run still covers everything it claims to track, whereas
@@ -281,6 +360,9 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 		}
 
 		tr := e.TestModel(ctx, p.BaseURL, p.APIKey, mid, p.APIFormat, p.ClientProfile())
+		if ctx.Err() != nil {
+			break
+		}
 		result.Results = append(result.Results, *tr)
 
 		if tr.Status == "ok" {
@@ -310,7 +392,9 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 			if remaining < 500*time.Millisecond {
 				remaining = 500 * time.Millisecond
 			}
-			time.Sleep(remaining)
+			if !waitInterval(ctx, remaining) {
+				break
+			}
 		}
 	}
 
@@ -332,20 +416,33 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 
 // RunCheck runs the test on all providers concurrently.
 // onResult is called as each provider finishes (from the provider's goroutine).
-func (e *Engine) RunCheck(ctx context.Context, providers []provider.Provider, mode CheckMode, logFn func(string), onResult func(*ProviderResult)) {
-	sem := make(chan struct{}, e.MaxConcurrency)
+func (e *Engine) RunCheck(ctx context.Context, providers []provider.Provider, mode CheckMode, logFn func(string), onResult func(context.Context, *ProviderResult)) {
+	sem := make(chan struct{}, max(1, e.MaxConcurrency))
 	var wg sync.WaitGroup
 
 	for _, p := range providers {
 		wg.Add(1)
 		go func(p provider.Provider) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
 
-			pr := e.TestProvider(ctx, p, mode, logFn)
+			providerCtx := ctx
+			if e.ProviderContext != nil {
+				var release context.CancelFunc
+				providerCtx, release = e.ProviderContext(ctx, p)
+				defer release()
+			}
+			if providerCtx.Err() != nil {
+				return
+			}
+			pr := e.TestProvider(providerCtx, p, mode, logFn)
 			if onResult != nil {
-				onResult(pr)
+				onResult(providerCtx, pr)
 			}
 		}(p)
 	}
@@ -357,7 +454,7 @@ func (e *Engine) RunCheck(ctx context.Context, providers []provider.Provider, mo
 func (e *Engine) RunBasicCheck(ctx context.Context, providers []provider.Provider, logFn func(string)) []*ProviderResult {
 	var mu sync.Mutex
 	var results []*ProviderResult
-	e.RunCheck(ctx, providers, ModeFull, logFn, func(pr *ProviderResult) {
+	e.RunCheck(ctx, providers, ModeFull, logFn, func(_ context.Context, pr *ProviderResult) {
 		mu.Lock()
 		results = append(results, pr)
 		mu.Unlock()

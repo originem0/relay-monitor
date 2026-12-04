@@ -3,13 +3,14 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
 
 // SSEEvent is a server-sent event.
 type SSEEvent struct {
-	Type string // event type: model_checked, provider_done, check_completed, event_created
+	Type string // check_started, check_progress, provider_done, or check_completed
 	Data string // payload (HTML fragment or JSON string)
 }
 
@@ -45,14 +46,20 @@ func (h *SSEHub) Subscribe() (chan SSEEvent, func()) {
 }
 
 func (h *SSEHub) Publish(event SSEEvent) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 
 	for ch := range h.clients {
 		select {
 		case ch <- event:
 		default:
-			// Client buffer full, skip (don't block other clients)
+			if event.Type == "check_started" || event.Type == "check_completed" {
+				select {
+				case <-ch:
+				default:
+				}
+				ch <- event
+			}
 		}
 	}
 }
@@ -96,7 +103,10 @@ func (h *SSEHub) HandleSSE(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Type, event.Data)
+			data := strings.ReplaceAll(strings.ReplaceAll(event.Data, "\r\n", "\n"), "\r", "\n")
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Type, strings.ReplaceAll(data, "\n", "\ndata: ")); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

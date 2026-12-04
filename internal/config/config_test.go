@@ -52,24 +52,10 @@ func TestLoadProvidersDeduplicate(t *testing.T) {
 		{"name": "Second", "base_url": "https://example.com/v2", "api_key": "sk-2", "access_token": "tok-abc"}
 	]`), 0644)
 
-	providers, err := LoadProviders(path)
-	if err != nil {
-		t.Fatalf("LoadProviders error: %v", err)
+	if _, err := LoadProviders(path); err == nil {
+		t.Fatal("conflicting accounts on the same hostname accepted")
 	}
-	if len(providers) != 1 {
-		t.Fatalf("got %d providers, want 1 (deduplicated)", len(providers))
-	}
-	// Should keep first entry's name and key
-	if providers[0].Name != "First" {
-		t.Errorf("name = %q, want First", providers[0].Name)
-	}
-	if providers[0].APIKey != "sk-1" {
-		t.Errorf("api_key = %q, want sk-1", providers[0].APIKey)
-	}
-	// Should absorb second entry's access token
-	if providers[0].AccessToken != "tok-abc" {
-		t.Errorf("access_token = %q, want tok-abc", providers[0].AccessToken)
-	}
+
 }
 
 func TestLoadProvidersEmpty(t *testing.T) {
@@ -126,8 +112,7 @@ func TestExtractHost(t *testing.T) {
 }
 
 // TLS verification must be on by default: the proxy forwards paid API keys,
-// and a silent InsecureSkipVerify default hands them to any MITM. Opting out
-// stays possible via ssl_verify = false.
+// with independent private roots available for explicitly configured hosts.
 func TestDefaultConfigVerifiesTLS(t *testing.T) {
 	if !DefaultConfig().SSLVerify {
 		t.Fatal("DefaultConfig().SSLVerify = false, want true")
@@ -138,5 +123,16 @@ func TestDefaultConfigVerifiesTLS(t *testing.T) {
 	}
 	if !cfg.SSLVerify {
 		t.Fatal("LoadConfig default SSLVerify = false, want true")
+	}
+}
+
+func TestLoadProvidersPreservesExistingName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "providers.json")
+	if err := os.WriteFile(path, []byte(`[{"name":" legacy","base_url":"https://demo.example/v1","api_key":"test"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadProviders(path)
+	if err != nil || len(p) != 1 || p[0].Name != " legacy" {
+		t.Fatal("existing name changed or rejected", err)
 	}
 }

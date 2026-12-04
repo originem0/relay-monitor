@@ -17,17 +17,12 @@
             {{if .ProxyWarming}}
                 <span class="status-badge status-degraded">Warming Up</span>
             {{else}}
-                <span class="status-badge status-ok">Active</span>
+                {{if .ModelCount}}<span class="status-badge status-ok">Active</span>{{else}}<span class="status-badge status-down">无可用模型</span>{{end}}
             {{end}}
         </div>
         <div>
             <div style="font-family:var(--mono);font-size:0.7rem;color:var(--text-dim);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:6px">Endpoint</div>
             <code id="proxy-endpoint" style="font-size:0.82rem">{{.ProxyEndpoint}}</code>
-        </div>
-        <div>
-            <div style="font-family:var(--mono);font-size:0.7rem;color:var(--text-dim);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:6px">API Key</div>
-            <code id="proxy-key" style="cursor:pointer;font-size:0.82rem" onclick="copyKey()" title="点击复制">{{if .ProxyAPIKey}}sk-relay-•••••{{else}}未设置{{end}}</code>
-            <input type="hidden" id="proxy-key-full" value="{{.ProxyAPIKey}}">
         </div>
         <div>
             <div style="font-family:var(--mono);font-size:0.7rem;color:var(--text-dim);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:6px">请求</div>
@@ -176,17 +171,6 @@
 {{end}}{{/* closes {{else}} of ProxyEnabled */}}
 
 <script>
-function copyKey() {
-    var key = document.getElementById('proxy-key-full').value;
-    if (!key) return;
-    navigator.clipboard.writeText(key).then(function() {
-        var el = document.getElementById('proxy-key');
-        var orig = el.textContent;
-        el.textContent = '已复制!';
-        setTimeout(function() { el.textContent = orig; }, 1500);
-    });
-}
-
 function esc(s) {
     var d = document.createElement('div');
     d.textContent = s || '';
@@ -200,6 +184,7 @@ function switchTab(name) {
         btn.style.borderBottomColor = t === name ? 'var(--accent)' : 'transparent';
         btn.style.color = t === name ? 'var(--text)' : 'var(--text-dim)';
     });
+    clearInterval(traceTimer);
     if (name === 'traces') loadTraces();
 }
 
@@ -280,7 +265,17 @@ function showTrace(id) {
                 h += '</tbody></table>';
             }
 
+            h += '<button class="btn btn-sm" id="explain-now">按本次请求条件重新选路</button><pre id="explain-result"></pre>';
             d.innerHTML = h;
+            document.getElementById('explain-now').onclick = async function() {
+                var out=document.getElementById('explain-result');
+                try {
+                    var resp=await fetch('/api/v1/routing/explain',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:t.model,endpoint:t.endpoint,stream:t.stream,tools:t.has_tools,tool_required:t.tool_required})});
+                    if(!resp.ok)throw new Error('HTTP '+resp.status);
+                    var result=await resp.json();
+                    out.textContent=(result.candidates||[]).map(c=>c.provider_name+' · '+c.breaker_state+' · '+c.score.toFixed(3)).join('\n')||'当前没有候选站点';
+                }catch(err){out.textContent=err.message;}
+            };
         }).catch(function() { d.innerHTML = '<div style="color:var(--down)">Failed to load trace</div>'; });
 }
 </script>

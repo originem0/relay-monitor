@@ -1,0 +1,111 @@
+package checker
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"relay-monitor/internal/clientprofile"
+	"relay-monitor/internal/provider"
+)
+
+func TestCatalogAuthorityUsesActualErrors(t *testing.T) {
+	subset := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("anthropic-version") != "" {
+			w.WriteHeader(401)
+			return
+		}
+		io.WriteString(w, `{"data":[{"id":"m"},{"id":"m"},{"id":""}]}`)
+	}))
+	defer subset.Close()
+	e := Engine{Client: subset.Client()}
+	models, err := e.FetchModels(context.Background(), subset.URL, "test", clientprofile.Config{Mode: provider.ClientModeAuto})
+	if err == nil || clearsCatalog(err) || len(models) != 1 || models[0] != "m" {
+		t.Fatalf("partial catalog %v, error %v", models, err)
+	}
+	p := provider.Provider{Name: "site", BaseURL: subset.URL, APIKey: "test", ClientMode: provider.ClientModeClaudeCode}
+	r := e.TestProvider(context.Background(), p, ModeFull, func(string) {})
+	if !r.ClearSnapshot {
+		t.Fatalf("explicit denial lost authority: %s", r.Error)
+	}
+	subset.Close()
+	r = e.TestProvider(context.Background(), p, ModeFull, func(string) {})
+	if r.ClearSnapshot || r.Error == "" {
+		t.Fatalf("transport error acquired authority: %s", r.Error)
+	}
+}
+
+func TestCappedCheckAcceptsStreamingOnlyResponses(t *testing.T) {
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Stream bool
+			Input  json.RawMessage
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		if !body.Stream {
+			http.Error(w, "stream required", 400)
+			return
+		}
+		var prompt string
+		json.Unmarshal(body.Input, &prompt)
+		for _, q := range TestPromptPool {
+			if q.Prompt == prompt {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\ndata: {\"type\":\"response.completed\"}\n\n", fmt.Sprint(q.Expected))
+				return
+			}
+		}
+	}))
+	defer relay.Close()
+	e := &Engine{Client: relay.Client(), Demand: map[string]provider.ModelDemand{"grok-4.6": {Requests: 10, Responses: 10, Streaming: 10}}}
+	r := e.TestModel(context.Background(), relay.URL, "test", "grok-4.6", "chat", clientprofile.Config{})
+	if !r.Correct || r.Status != "ok" {
+		t.Fatalf("stream-only verification: %+v", r)
+	}
+}
+
+func TestFirstEventAloneIsNotStreamingCapability(t *testing.T) {
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"response.created\"}\n\n")
+	}))
+	defer relay.Close()
+	result := ProbeStreaming(context.Background(), relay.Client(), relay.URL, "test", "m", "responses", clientprofile.Config{})
+	if result != nil && *result {
+		t.Fatal("incomplete stream reported as supported")
+	}
+}
+
+func TestPrivateCAIsScopedToUpstreamAuthority(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	first := httptest.NewTLSServer(handler)
+	second := httptest.NewTLSServer(handler)
+	defer first.Close()
+	defer second.Close()
+	path := filepath.Join(t.TempDir(), "test-ca.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: first.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(first.URL)
+	client, err := NewClient(map[string]string{u.Host: path}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Get(first.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp, err = client.Get(second.URL); err == nil {
+		resp.Body.Close()
+		t.Fatal("private root trusted for unconfigured port")
+	}
+}
