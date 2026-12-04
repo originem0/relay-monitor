@@ -1,0 +1,15 @@
+{{if .Incomplete}}<p class="text-warn">模型目录读取不完整，可收起后重新展开重试。</p>{{end}}
+{{if .Models}}
+<div class="table-wrap">
+    <table class="detail-table">
+        <thead><tr><th>模型 ID</th><th>类型</th></tr></thead>
+        <tbody>
+            {{range .Models}}
+            <tr><td>{{.ID}}</td><td>{{if .Kind}}{{.Kind}}{{else}}按模型名识别{{end}}</td></tr>
+            {{end}}
+        </tbody>
+    </table>
+</div>
+{{else if not .Incomplete}}
+<p class="text-dim">目录中没有识别到非对话模型。</p>
+{{end}}

@@ -55,13 +55,25 @@ func clearsCatalog(err error) bool {
 	return errors.As(err, &e) && e.Clear
 }
 
-// modelCatalog maps model IDs to whether the upstream declares a non-chat kind.
-type modelCatalog map[string]bool
+// modelCatalog maps model IDs to their recognized non-chat kind, when supplied.
+type modelCatalog map[string]string
+
+func (c modelCatalog) add(id, kind string) {
+	current := c[id]
+	// Retain explicit metadata across client catalogs and resolve conflicting kinds consistently.
+	if current == "" || (kind != "" && kind < current) {
+		c[id] = kind
+	}
+}
+
+func (c modelCatalog) isNonChat(id string) bool {
+	return c[id] != "" || provider.ShouldSkip(id)
+}
 
 func (c modelCatalog) chatModels() []string {
 	var models []string
-	for id, nonChat := range c {
-		if !nonChat && !provider.ShouldSkip(id) {
+	for id := range c {
+		if !c.isNonChat(id) {
 			models = append(models, id)
 		}
 	}
@@ -73,6 +85,24 @@ func (c modelCatalog) chatModels() []string {
 func (e *Engine) FetchModels(ctx context.Context, baseURL, apiKey string, profile clientprofile.Config) ([]string, error) {
 	catalog, err := e.fetchModelCatalog(ctx, baseURL, apiKey, profile)
 	return slices.Sorted(maps.Keys(catalog)), err
+}
+
+type NonChatModel struct {
+	ID   string
+	Kind string
+}
+
+// FetchNonChatModels lists catalog entries excluded from chat checks.
+func (e *Engine) FetchNonChatModels(ctx context.Context, p provider.Provider) ([]NonChatModel, error) {
+	ctx = provider.WithOutboundProxy(ctx, p.UseOutboundProxy)
+	catalog, err := e.fetchModelCatalog(ctx, p.BaseURL, p.APIKey, p.ClientProfile())
+	var models []NonChatModel
+	for _, id := range slices.Sorted(maps.Keys(catalog)) {
+		if catalog.isNonChat(id) {
+			models = append(models, NonChatModel{ID: id, Kind: catalog[id]})
+		}
+	}
+	return models, err
 }
 
 func (e *Engine) fetchModelCatalog(ctx context.Context, baseURL, apiKey string, profile clientprofile.Config) (modelCatalog, error) {
@@ -102,9 +132,8 @@ func (e *Engine) fetchModelCatalog(ctx context.Context, baseURL, apiKey string, 
 				allPersistent = allPersistent && clearsCatalog(result.err)
 				continue
 			}
-			for id, nonChat := range result.models {
-				// One client may omit metadata that the other returns for the same ID.
-				merged[id] = merged[id] || nonChat
+			for id, kind := range result.models {
+				merged.add(id, kind)
 			}
 		}
 		if len(failures) > 0 {
@@ -178,12 +207,13 @@ func (e *Engine) fetchModels(ctx context.Context, baseURL, apiKey string, profil
 				// Optional or non-string metadata must not invalidate a usable model ID.
 				var kind string
 				_ = json.Unmarshal(m.Kind, &kind)
-				nonChat := false
-				switch strings.ToLower(strings.TrimSpace(kind)) {
+				kind = strings.ToLower(strings.TrimSpace(kind))
+				switch kind {
 				case "embedding", "embeddings", "rerank", "reranker", "decision":
-					nonChat = true
+				default:
+					kind = ""
 				}
-				models[id] = models[id] || nonChat
+				models.add(id, kind)
 			}
 			if len(models) == 0 {
 				return nil, &CatalogError{Reason: "catalog has no valid model IDs"}

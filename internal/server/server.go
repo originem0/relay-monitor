@@ -338,6 +338,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /proxy", s.handleProxy)
 	mux.HandleFunc("GET /provider/add", s.handleAddProviderPage)
 	mux.HandleFunc("GET /provider/{name}", s.handleProvider)
+	mux.HandleFunc("GET /provider/{name}/non-chat-models", s.handleNonChatModels)
 
 	// API
 	mux.HandleFunc("POST /api/v1/check/stream-tools", s.handleStreamToolsCheck)

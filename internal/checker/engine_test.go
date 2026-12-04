@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -117,6 +118,11 @@ func TestTestProviderSkipsNonChatCatalogKinds(t *testing.T) {
 	models, err := eng.FetchModels(context.Background(), p.BaseURL, p.APIKey, p.ClientProfile())
 	if err != nil || len(models) != 4 {
 		t.Fatalf("catalogue listing lost IDs: %v, %v", models, err)
+	}
+	nonChat, err := eng.FetchNonChatModels(context.Background(), p)
+	want := []NonChatModel{{ID: "BAAI/bge-m3", Kind: "embedding"}, {ID: "cloudflare/clef", Kind: "decision"}, {ID: "legacy-embedding"}}
+	if err != nil || !slices.Equal(nonChat, want) {
+		t.Fatalf("non-chat catalogue got %v, want %v: %v", nonChat, want, err)
 	}
 	result := eng.TestProvider(context.Background(), p, ModeFull, func(string) {})
 	if result.Error != "" || result.ModelsFound != 1 || len(result.Results) != 1 || result.Results[0].Model != "legacy-chat" {

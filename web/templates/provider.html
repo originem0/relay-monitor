@@ -140,6 +140,15 @@
     </form>
 </details>
 
+<details class="provider-advanced"
+         hx-get="/provider/{{pathSegment .Provider.Name}}/non-chat-models"
+         hx-trigger="toggle[event.target.open] queue:none"
+         hx-target="#non-chat-model-list"
+         hx-indicator="#non-chat-model-spinner">
+    <summary class="text-dim">显示非对话模型 <span id="non-chat-model-spinner" class="htmx-indicator">读取中…</span></summary>
+    <div id="non-chat-model-list" aria-live="polite"></div>
+</details>
+
 {{if not $noChat}}
 {{if .Provider.ResultsRunID}}
 <p class="text-dim mb-2">模型表更新于 {{.Provider.ResultsAt.Local.Format "01-02 15:04:05"}} · <a href="/checks/{{.Provider.ResultsRunID}}">查看本轮检测</a></p>

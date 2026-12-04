@@ -367,6 +367,23 @@ func (s *Server) handleModelProviders(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleNonChatModels(w http.ResponseWriter, r *http.Request) {
+	p := s.findProvider(r.PathValue("name"))
+	if p == nil {
+		http.NotFound(w, r)
+		return
+	}
+	models, err := s.engine.FetchNonChatModels(r.Context(), *p)
+	data := struct {
+		Models     []checker.NonChatModel
+		Incomplete bool
+	}{Models: models, Incomplete: err != nil}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.tmpls["fragments"].ExecuteTemplate(w, "non_chat_models.html", data); err != nil {
+		log.Printf("template non_chat_models.html: %v", err)
+	}
+}
+
 func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	provMeta := s.findProvider(name)

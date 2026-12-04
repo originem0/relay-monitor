@@ -29,6 +29,59 @@ func TestNewParsesClientModeTemplates(t *testing.T) {
 	}
 }
 
+func TestProviderLoadsNonChatModelsOnDemand(t *testing.T) {
+	var reads atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected catalog request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		reads.Add(1)
+		fmt.Fprint(w, `{"data":[{"id":"BAAI/bge-m3","kind":"embedding"},{"id":"cloudflare/clef","kind":"decision"},{"id":"legacy-chat"}]}`)
+	}))
+	defer upstream.Close()
+	st, err := store.New(filepath.Join(t.TempDir(), "monitor.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "Embedding&Reranker", BaseURL: upstream.URL + "/v1", APIKey: "sample-secret"}
+	if _, err := st.BindProvider(p.Name, p); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.AdminPassword = "test-admin"
+	srv, err := New(cfg, st, &checker.Engine{Client: upstream.Client()}, []provider.Provider{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := srv.handler()
+	request := func(path string, authenticated bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if authenticated {
+			req.SetBasicAuth("admin", cfg.AdminPassword)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	path := "/provider/" + url.PathEscape(p.Name)
+	page := request(path, true)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "显示非对话模型") || reads.Load() != 0 {
+		t.Fatal("initial provider page should present the optional catalog without fetching it")
+	}
+	if rejected := request(path+"/non-chat-models", false); rejected.Code != http.StatusUnauthorized || reads.Load() != 0 {
+		t.Fatal("catalog requests must go through administrator authentication")
+	}
+	rec := request(path+"/non-chat-models", true)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || reads.Load() != 1 || !strings.Contains(body, "<td>BAAI/bge-m3</td><td>embedding</td>") ||
+		!strings.Contains(body, "<td>cloudflare/clef</td><td>decision</td>") || strings.Contains(body, "legacy-chat") || strings.Contains(body, p.APIKey) {
+		t.Fatalf("unexpected non-chat catalog response, status %d", rec.Code)
+	}
+}
+
 func TestDashboardWithoutChangeFeed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "monitor.db")
 	db, err := sql.Open("sqlite", path)
