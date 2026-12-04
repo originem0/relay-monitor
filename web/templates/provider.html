@@ -10,13 +10,14 @@
     <div class="health-badge {{if ge .Provider.Health 80}}health-good{{else if ge .Provider.Health 50}}health-warn{{else}}health-bad{{end}}">
         {{.Provider.Health}}
     </div>
-    <button class="btn btn-sm"
+    <button type="button" class="btn btn-sm"
             id="btn-test-provider"
+            {{if .Provider.Disabled}}disabled aria-describedby="check-feedback"{{else}}
             hx-post="/api/v1/check/trigger/{{pathSegment .Provider.Name}}"
             hx-target="#check-feedback"
             hx-swap="innerHTML"
             hx-disabled-elt="this"
-            hx-indicator="#check-spinner">
+            hx-indicator="#check-spinner"{{end}}>
         测试当前站点模型
     </button>
     <span id="check-spinner" class="htmx-indicator" style="font-size:0.85rem;color:var(--accent)">测试中...</span>
@@ -44,7 +45,7 @@
             hx-swap="innerHTML">
         删除
     </button>
-    <span id="check-feedback"></span>
+    <span id="check-feedback" role="status">{{if .Provider.Disabled}}启用检测后可测试本站{{end}}</span>
 </div>
 
 <p class="text-dim mb-2">{{.Provider.URL}}</p>
@@ -167,6 +168,16 @@
 </div>
 <script>
 (() => {
+    const checkFeedback = document.getElementById('check-feedback');
+    checkFeedback.addEventListener('htmx:beforeSwap', (event) => {
+        const {xhr} = event.detail;
+        if (xhr.status !== 409) return;
+        const message = xhr.getResponseHeader('Content-Type')?.startsWith('text/plain') ? xhr.responseText.trim() : '';
+        checkFeedback.textContent = message || '当前无法启动检测';
+        event.detail.shouldSwap = false;
+        event.detail.isError = false;
+    });
+
     const editor = document.getElementById('provider-editor');
     editor.querySelectorAll('[data-saved-credential]').forEach((input) => {
         const name = input.name;

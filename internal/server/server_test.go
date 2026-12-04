@@ -423,6 +423,43 @@ func TestTriggerSingleCheckConflictsWithRunningCheck(t *testing.T) {
 	}
 }
 
+func TestDisabledProviderOmitsCheckAction(t *testing.T) {
+	st, err := store.New(filepath.Join(t.TempDir(), "relay-monitor.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "Embedding&Reranker", BaseURL: "https://example.test/v1", APIKey: "test", Disabled: true}
+	if _, err := st.BindProvider(p.Name, p); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.AdminPassword = "test-admin"
+	srv, err := New(cfg, st, nil, []provider.Provider{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := url.PathEscape(p.Name)
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.SetBasicAuth("admin", cfg.AdminPassword)
+		rec := httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, req)
+		return rec
+	}
+	page := request(http.MethodGet, "/provider/"+path)
+	_, afterButtonID, found := strings.Cut(page.Body.String(), `id="btn-test-provider"`)
+	attributes, _, _ := strings.Cut(afterButtonID, ">")
+	if page.Code != http.StatusOK || !found || !strings.Contains(attributes, "disabled") || strings.Contains(attributes, "hx-post") ||
+		!strings.Contains(page.Body.String(), "启用检测后可测试本站") {
+		t.Fatal("disabled station must show an unavailable check button and explain how to enable it")
+	}
+	trigger := request(http.MethodPost, "/api/v1/check/trigger/"+path)
+	if trigger.Code != http.StatusConflict || strings.TrimSpace(trigger.Body.String()) != "站点已禁用" {
+		t.Fatalf("disabled station check returned %d %s", trigger.Code, trigger.Body.String())
+	}
+}
+
 // The scheduler's check callback calls ProvidersSnapshot on every tick rather
 // than closing over the slice passed to New. This test locks the half of that
 // contract that lives here: mutations made through the handlers must be visible
