@@ -496,61 +496,61 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 		data.Provider.Balance = fmt.Sprintf("$%.2f", *dp.LastBalance/provMeta.QuotaUnit())
 	}
 
-	// Get stored test results for this provider
+	// The full snapshot anchors the display to the active configuration. Recent
+	// quick results replace individual displayed rows without affecting routing.
 	storedResults, _ := s.store.GetProviderResults(dp.ID)
-	resultMap := make(map[string]store.CheckResultRow)
+	resultMap := make(map[string]ModelRow, len(storedResults))
+	addRow := func(cr store.CheckResultRow, quick bool) {
+		resultMap[cr.Model] = ModelRow{
+			Model: cr.Model, Vendor: provider.IdentifyVendor(cr.Model), Status: cr.Status,
+			Correct: cr.Correct, LatencyMs: cr.LatencyMs, Error: cr.ErrorMsg,
+			CheckedAt: cr.CheckedAt, QuickCheck: quick,
+		}
+	}
 	for _, cr := range storedResults {
-		resultMap[cr.Model] = cr
+		addRow(cr, false)
 		if cr.CheckedAt.After(data.Provider.ResultsAt) {
 			data.Provider.ResultsAt = cr.CheckedAt
 			data.Provider.ResultsRunID = cr.RunID
 		}
 	}
-	if latestCheck != nil && latestCheck.Models > 0 && latestCheck.RunID != data.Provider.ResultsRunID {
+	latestInTable := false
+	if snapshot := data.Provider.ResultsRunID; snapshot != "" {
+		quickResults, err := s.store.ProviderQuickResultsAfter(dp.ID, snapshot, data.Provider.ResultsAt)
+		if err != nil {
+			log.Printf("[provider] load quick model results for %s: %v", name, err)
+		}
+		for _, cr := range quickResults {
+			addRow(cr, true)
+			latestInTable = latestInTable || (latestCheck != nil && cr.RunID == latestCheck.RunID)
+		}
+	}
+	if latestCheck != nil && latestCheck.Models > 0 && latestCheck.RunID != data.Provider.ResultsRunID && !latestInTable {
 		data.Provider.RecentModels, err = s.store.ProviderRunResults(latestCheck.RunID, dp.ID)
 		if err != nil {
 			log.Printf("[provider] load recent models for %s: %v", name, err)
 		}
 	}
 
-	// Page loads must never depend on an external relay. The explicit check
-	// button refreshes this snapshot; until then, show the last stored result.
-	allModels := make([]string, 0, len(storedResults))
-	for _, cr := range storedResults {
-		allModels = append(allModels, cr.Model)
-	}
-
-	// Build model rows from the current stored snapshot.
-	seen := make(map[string]bool)
-	for _, m := range allModels {
-		if seen[m] {
-			continue
-		}
-		seen[m] = true
-		row := ModelRow{
-			Model:  m,
-			Vendor: provider.IdentifyVendor(m),
-			Status: "untested",
-		}
-		if cr, ok := resultMap[m]; ok {
-			row.Status = cr.Status
-			row.Correct = cr.Correct
-			row.LatencyMs = cr.LatencyMs
-			row.Error = cr.ErrorMsg
-			row.CheckedAt = cr.CheckedAt
-		}
+	for _, row := range resultMap {
 		data.Models = append(data.Models, row)
 	}
 
-	// Sort: correct first (by latency asc), then wrong, then untested, then error
+	// Put quick-checked models first, then rank by result and latency.
 	sort.Slice(data.Models, func(i, j int) bool {
 		a, b := data.Models[i], data.Models[j]
+		if a.QuickCheck != b.QuickCheck {
+			return a.QuickCheck
+		}
 		aRank := modelSortRank(a)
 		bRank := modelSortRank(b)
 		if aRank != bRank {
 			return aRank < bRank
 		}
-		return a.LatencyMs < b.LatencyMs
+		if a.LatencyMs != b.LatencyMs {
+			return a.LatencyMs < b.LatencyMs
+		}
+		return a.Model < b.Model
 	})
 
 	s.render(w, "provider.html", data)

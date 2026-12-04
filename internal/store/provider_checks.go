@@ -54,3 +54,24 @@ func (s *Store) LatestProviderChecks(providerID int64) (map[int64]ProviderCheckR
 	}
 	return checks, rows.Err()
 }
+
+// ProviderQuickResultsAfter returns the newest quick result per model since the
+// current full snapshot. The snapshot anchors the query to the current configuration.
+func (s *Store) ProviderQuickResultsAfter(providerID int64, snapshotRun string, snapshotAt time.Time) ([]CheckResultRow, error) {
+	stamp := sqliteTime(snapshotAt)
+	rows, err := s.db.Query(`WITH ranked AS (
+		SELECT cr.id, ROW_NUMBER() OVER (PARTITION BY cr.model ORDER BY datetime(cr.checked_at) DESC, cr.id DESC) AS latest
+		FROM check_results cr JOIN check_runs r ON r.id=cr.run_id
+		WHERE cr.provider_id=? AND r.mode='quick' AND (datetime(cr.checked_at)>? OR
+			(datetime(cr.checked_at)=? AND r.rowid>(SELECT rowid FROM check_runs WHERE id=?)))
+	)
+	SELECT cr.id,cr.run_id,cr.provider_id,p.name,cr.model,cr.vendor,cr.status,cr.correct,
+		COALESCE(cr.answer,''),cr.latency_ms,COALESCE(cr.error_msg,''),cr.has_reasoning,cr.checked_at
+	FROM ranked JOIN check_results cr ON cr.id=ranked.id JOIN providers p ON p.id=cr.provider_id
+	WHERE ranked.latest=1 ORDER BY cr.model`, providerID, stamp, stamp, snapshotRun)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanCheckResults(rows)
+}

@@ -82,9 +82,13 @@ func (s *Server) handleProviderCredential(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	lastCheck := s.lastCheck
+	if !lastCheck.IsZero() {
+		lastCheck = lastCheck.Local()
+	}
 	status := map[string]any{
 		"checking": s.isChecking, "run_id": s.runID,
-		"last_check": s.lastCheck.Format("15:04:05"),
+		"last_check": lastCheck.Format("15:04:05"),
 		"providers":  len(s.providers),
 	}
 	s.mu.Unlock()

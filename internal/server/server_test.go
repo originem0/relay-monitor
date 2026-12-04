@@ -43,7 +43,10 @@ func TestProviderPagesShowRecentQuickCheck(t *testing.T) {
 	if err := st.InsertCheckRun("full-test", "full", "scheduled"); err != nil {
 		t.Fatal(err)
 	}
-	full := []store.CheckResultInput{{Model: "full-model", Vendor: "Other", Status: "error", ErrorMsg: "old failure"}}
+	full := []store.CheckResultInput{
+		{Model: "full-model", Vendor: "Other", Status: "error", ErrorMsg: "old failure"},
+		{Model: "quick-model", Vendor: "Other", Status: "error", ErrorMsg: "failure before quick check"},
+	}
 	if err := st.ApplyProviderCheckEx("full-test", id, full, time.Now().Add(-time.Hour), true, true, false, true, "down", 0, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +66,7 @@ func TestProviderPagesShowRecentQuickCheck(t *testing.T) {
 	handler := srv.handler()
 	for path, want := range map[string][]string{
 		"/":               {"最近巡检", "快检", "1/1 正确", "全量结果"},
-		"/provider/relay": {"最近巡检", "快检", "1/1 正确", "quick-model", "全量模型结果", "full-model", "old failure"},
+		"/provider/relay": {"最近巡检", "快检", "1/1 正确", "quick-model", "上次全量", "full-model", "old failure"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.SetBasicAuth("admin", cfg.AdminPassword)
@@ -77,9 +80,27 @@ func TestProviderPagesShowRecentQuickCheck(t *testing.T) {
 				t.Errorf("%s is missing %q", path, value)
 			}
 		}
+		if path == "/provider/relay" && (strings.Count(rec.Body.String(), "<td>quick-model</td>") != 1 ||
+			strings.Contains(rec.Body.String(), "failure before quick check")) {
+			t.Fatal("the model table should show the quick result in place of that model's old result")
+		}
+	}
+	if err := st.InsertCheckRun("catalog-only", "quick", "scheduled"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ApplyProviderCheckEx("catalog-only", id, nil, time.Now().Add(time.Second), false, false, false, false, "down", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/provider/relay", nil)
+	req.SetBasicAuth("admin", cfg.AdminPassword)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "已读取目录，本轮未测模型") ||
+		!strings.Contains(rec.Body.String(), "· 快检</td>") || strings.Contains(rec.Body.String(), "failure before quick check") {
+		t.Fatal("a catalog-only run should retain the most recent tested model result")
 	}
 	models, err := st.GetProviderResults(id)
-	if err != nil || len(models) != 1 || models[0].Model != "full-model" {
+	if err != nil || len(models) != 2 || models[1].Model != "quick-model" || models[1].ErrorMsg != "failure before quick check" {
 		t.Fatalf("quick check changed the routing snapshot: %v, %v", models, err)
 	}
 }

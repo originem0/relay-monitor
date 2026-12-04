@@ -192,13 +192,14 @@ func (c ProviderCard) CheckedWarn() bool {
 
 // ModelRow is the view model for a model in the provider detail table.
 type ModelRow struct {
-	Model     string
-	Vendor    string
-	Status    string
-	Correct   bool
-	LatencyMs int64
-	Error     string
-	CheckedAt time.Time
+	Model      string
+	Vendor     string
+	Status     string
+	Correct    bool
+	LatencyMs  int64
+	Error      string
+	CheckedAt  time.Time
+	QuickCheck bool
 }
 
 // ModelGroup is the view model for a model row in the models page.
@@ -473,7 +474,7 @@ func (s *Server) basePageData(title string) pageData {
 
 	var lastCheckStr string
 	if !lastCheck.IsZero() {
-		lastCheckStr = lastCheck.Format("15:04:05")
+		lastCheckStr = lastCheck.Local().Format("15:04:05")
 	}
 
 	return pageData{
