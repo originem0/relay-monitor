@@ -52,6 +52,10 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("[dashboard] load results failed: %v", err)
 	}
+	checks, err := s.store.LatestProviderChecks(0)
+	if err != nil {
+		log.Printf("[dashboard] load recent checks: %v", err)
+	}
 
 	// Group results by provider
 	provResults := make(map[int64][]store.CheckResultRow)
@@ -76,7 +80,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			URL:          dp.BaseURL,
 			Health:       int(dp.Health),
 			BalanceError: dp.BalanceError, BalanceUpdated: dp.BalanceCheckedAt.Time,
-			ErrorMsg: dp.LastError,
+			ErrorMsg:    dp.LastError,
+			LatestCheck: describeProviderCheck(checks[dp.ID]),
+		}
+		if check := card.LatestCheck; check != nil && check.Status != "" {
+			card.ErrorMsg = check.CatalogError
 		}
 		if meta, ok := provMeta[dp.Name]; ok {
 			card.Pinned = meta.Pinned
@@ -437,6 +445,15 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := s.basePageData(dp.Name)
+	checks, err := s.store.LatestProviderChecks(dp.ID)
+	if err != nil {
+		log.Printf("[provider] load recent check for %s: %v", name, err)
+	}
+	latestCheck := describeProviderCheck(checks[dp.ID])
+	catalogError := dp.LastError
+	if latestCheck != nil && latestCheck.Status != "" {
+		catalogError = latestCheck.CatalogError
+	}
 	data.Provider = &providerDetail{
 		Name:                   dp.Name,
 		Status:                 dp.Status,
@@ -460,14 +477,16 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 		UseOutboundProxy:       provMeta.UseOutboundProxy,
 		OutboundProxyAvailable: s.cfg.OutboundProxyURL != "",
 		CatalogEndpoint:        strings.TrimRight(dp.BaseURL, "/") + "/models",
-		CatalogFailures:        savedCatalogFailures(*provMeta, dp.LastError),
+		CatalogFailures:        savedCatalogFailures(*provMeta, catalogError),
 		StateUpdatedAt:         dp.UpdatedAt,
+		LatestCheck:            latestCheck,
 	}
-	if dp.LastError != "" {
-		runID, endedAt, err := s.store.FindProviderFailureRun(name, dp.LastError, dp.UpdatedAt)
-		if err == nil {
-			data.Provider.CatalogRunID = runID
-			data.Provider.CatalogRunAt = endedAt
+	if catalogError != "" {
+		if latestCheck != nil && latestCheck.Status != "" {
+			data.Provider.CatalogRunID = latestCheck.RunID
+			data.Provider.CatalogRunAt = latestCheck.CheckedAt
+		} else if runID, endedAt, err := s.store.FindProviderFailureRun(name, catalogError, dp.UpdatedAt); err == nil {
+			data.Provider.CatalogRunID, data.Provider.CatalogRunAt = runID, endedAt
 		}
 	}
 	if comparison := provMeta.ClientComparison; comparison.Result != "" && comparison.EvidenceKey == provMeta.EvidenceKey() {
@@ -485,6 +504,12 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 		if cr.CheckedAt.After(data.Provider.ResultsAt) {
 			data.Provider.ResultsAt = cr.CheckedAt
 			data.Provider.ResultsRunID = cr.RunID
+		}
+	}
+	if latestCheck != nil && latestCheck.Models > 0 && latestCheck.RunID != data.Provider.ResultsRunID {
+		data.Provider.RecentModels, err = s.store.ProviderRunResults(latestCheck.RunID, dp.ID)
+		if err != nil {
+			log.Printf("[provider] load recent models for %s: %v", name, err)
 		}
 	}
 

@@ -29,6 +29,61 @@ func TestNewParsesClientModeTemplates(t *testing.T) {
 	}
 }
 
+func TestProviderPagesShowRecentQuickCheck(t *testing.T) {
+	st, err := store.New(filepath.Join(t.TempDir(), "monitor.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "relay", BaseURL: "https://relay.example/v1", APIKey: "test"}
+	id, err := st.BindProvider(p.Name, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertCheckRun("full-test", "full", "scheduled"); err != nil {
+		t.Fatal(err)
+	}
+	full := []store.CheckResultInput{{Model: "full-model", Vendor: "Other", Status: "error", ErrorMsg: "old failure"}}
+	if err := st.ApplyProviderCheckEx("full-test", id, full, time.Now().Add(-time.Hour), true, true, false, true, "down", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertCheckRun("quick-test", "quick", "scheduled"); err != nil {
+		t.Fatal(err)
+	}
+	quick := []store.CheckResultInput{{Model: "quick-model", Vendor: "Other", Status: "ok", Correct: true}}
+	if err := st.ApplyProviderCheckEx("quick-test", id, quick, time.Now(), false, false, false, false, "ok", 100, ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.AdminPassword = "test-admin"
+	srv, err := New(cfg, st, nil, []provider.Provider{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := srv.handler()
+	for path, want := range map[string][]string{
+		"/":               {"最近巡检", "快检", "1/1 正确", "全量结果"},
+		"/provider/relay": {"最近巡检", "快检", "1/1 正确", "quick-model", "全量模型结果", "full-model", "old failure"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.SetBasicAuth("admin", cfg.AdminPassword)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s returned %d", path, rec.Code)
+		}
+		for _, value := range want {
+			if !strings.Contains(rec.Body.String(), value) {
+				t.Errorf("%s is missing %q", path, value)
+			}
+		}
+	}
+	models, err := st.GetProviderResults(id)
+	if err != nil || len(models) != 1 || models[0].Model != "full-model" {
+		t.Fatalf("quick check changed the routing snapshot: %v, %v", models, err)
+	}
+}
+
 func TestProviderShowsSavedDiagnosticsAndRecordsLocalClientResult(t *testing.T) {
 	var upstreamRequests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

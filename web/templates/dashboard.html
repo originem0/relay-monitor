@@ -7,6 +7,7 @@
 <div class="provider-grid" id="provider-grid">
     {{range .Providers}}
     {{$noChat := eq .Status "no-chat-models"}}
+    {{$card := .}}
     <a href="/provider/{{pathSegment .Name}}" class="provider-card{{if .Pinned}} pinned{{end}}{{if .Disabled}} disabled{{end}}" data-name="{{.Name}}" data-url="{{.URL}}"{{if or .Disabled .RoutePaused}} style="opacity:0.5"{{end}}>
         <div class="provider-card-header">
             {{if .Pinned}}<span class="pin-icon" title="已置顶">&#9733;</span>{{end}}
@@ -14,12 +15,20 @@
             <span class="provider-name">{{.Name}}</span>
             {{if and .Platform (ne .Platform "unknown")}}<span class="platform-tag">{{.Platform}}</span>{{end}}
         </div>
+        {{with .LatestCheck}}
+        <div class="provider-stats" title="{{.CheckedAt.Local.Format "2006-01-02 15:04:05 -07:00"}}">
+            <span>最近巡检 <span class="stat-value">{{relTime .CheckedAt}}</span> · {{.ModeLabel}}</span>
+            {{if or (ne .Mode "full") (not (.CheckedAt.Equal $card.CheckedAt))}}<span>{{.Summary}}</span>{{end}}
+        </div>
+        {{end}}
         {{if .ErrorMsg}}<div class="provider-error">{{.ErrorMsg}}</div>{{end}}
         <div class="provider-stats">
             {{if $noChat}}<span>无可巡检的对话模型</span>{{else}}
-            <span><span class="stat-value">{{.ModelsOK}}/{{.ModelsTotal}}</span> 正确</span>
+            <span>全量模型 <span class="stat-value">{{.ModelsOK}}/{{.ModelsTotal}}</span> 正确</span>
             <span>延迟 <span class="stat-value">{{if .AvgLatencyMs}}{{printf "%.1f" .AvgLatencyMs}}s{{else}}-{{end}}</span></span>
-            <span>检测 <span class="stat-value{{if .CheckedWarn}} text-err{{end}}">{{.CheckedLabel}}{{if .CheckedWarn}} &#9888;{{end}}</span></span>
+            {{if or (not .LatestCheck) (not (.LatestCheck.CheckedAt.Equal .CheckedAt))}}
+            <span>全量结果 <span class="stat-value{{if .CheckedWarn}} text-err{{end}}">{{.CheckedLabel}}{{if .CheckedWarn}} &#9888;{{end}}</span></span>
+            {{end}}
             {{end}}
             {{if .Balance}}<span title="{{if .LowBalance}}余额偏低 · {{end}}上次成功查询 {{relTime .BalanceUpdated}}">余额 <span class="stat-value{{if .LowBalance}} low-balance{{end}}">${{printf "%.2f" (deref .Balance)}}</span></span>{{end}}{{if and .HasAccessToken .BalanceError}}<span class="text-err">{{.BalanceError}}</span>{{end}}
         </div>

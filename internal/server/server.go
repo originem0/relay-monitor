@@ -115,6 +115,36 @@ type ProviderCard struct {
 	Disabled       bool
 	RoutePaused    bool
 	CheckedAt      time.Time
+	LatestCheck    *providerCheckView
+}
+
+type providerCheckView struct {
+	store.ProviderCheckRow
+	ModeLabel string
+	Summary   string
+}
+
+func describeProviderCheck(check store.ProviderCheckRow) *providerCheckView {
+	if check.RunID == "" {
+		return nil
+	}
+	view := &providerCheckView{ProviderCheckRow: check, ModeLabel: "全量"}
+	if check.Mode == "quick" {
+		view.ModeLabel = "快检"
+	}
+	switch {
+	case check.CatalogError != "" && check.Models == 0:
+		view.Summary = "模型目录读取失败"
+	case check.CatalogError != "":
+		view.Summary = fmt.Sprintf("目录读取异常，%d/%d 正确", check.Correct, check.Models)
+	case check.Status == noChatModelsStatus:
+		view.Summary = "无可巡检的对话模型"
+	case check.Models == 0:
+		view.Summary = "已读取目录，本轮未测模型"
+	default:
+		view.Summary = fmt.Sprintf("%d/%d 正确", check.Correct, check.Models)
+	}
+	return view
 }
 
 func relTime(t time.Time) string {
@@ -241,6 +271,8 @@ type providerDetail struct {
 	CatalogRunID           string
 	CatalogRunAt           time.Time
 	ClientComparison       provider.ClientComparison
+	LatestCheck            *providerCheckView
+	RecentModels           []store.CheckResultRow
 }
 
 type pageData struct {

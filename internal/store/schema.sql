@@ -43,6 +43,16 @@ CREATE TABLE IF NOT EXISTS check_results (
 CREATE INDEX IF NOT EXISTS idx_cr_prov_model ON check_results(provider_id, model, checked_at);
 CREATE INDEX IF NOT EXISTS idx_cr_run ON check_results(run_id);
 
+CREATE TABLE IF NOT EXISTS latest_provider_checks (
+    provider_id   INTEGER PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+    run_id        TEXT NOT NULL REFERENCES check_runs(id) ON DELETE CASCADE,
+    checked_at    DATETIME NOT NULL,
+    status        TEXT NOT NULL,
+    catalog_error TEXT NOT NULL,
+    models_count  INTEGER NOT NULL,
+    correct_count INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS current_results (
     provider_id   INTEGER NOT NULL REFERENCES providers(id),
     run_id        TEXT NOT NULL,

@@ -109,7 +109,7 @@ func (s *Store) BindProvider(oldName string, p provider.Provider) (int64, error)
 	case nil:
 		changed := strings.TrimRight(previousURL, "/") != strings.TrimRight(p.BaseURL, "/") || previousFormat != format || (previousKey != "" && previousKey != key)
 		if changed {
-			for _, stmt := range []string{"DELETE FROM current_results WHERE provider_id=?", "DELETE FROM capabilities WHERE provider_id=?", "UPDATE providers SET status='unknown',health=0,last_error='',last_balance=NULL,balance_checked_at=NULL,balance_error='',platform='unknown' WHERE id=?"} {
+			for _, stmt := range []string{"DELETE FROM current_results WHERE provider_id=?", "DELETE FROM latest_provider_checks WHERE provider_id=?", "DELETE FROM capabilities WHERE provider_id=?", "UPDATE providers SET status='unknown',health=0,last_error='',last_balance=NULL,balance_checked_at=NULL,balance_error='',platform='unknown' WHERE id=?"} {
 				if _, err = tx.Exec(stmt, id); err != nil {
 					return 0, err
 				}
@@ -246,7 +246,11 @@ func (s *Store) ApplyProviderCheckEx(runID string, providerID int64, results []C
 
 	ts := sqliteTime(checkedAt)
 
+	correct := 0
 	for _, r := range results {
+		if r.Correct {
+			correct++
+		}
 		if _, err := tx.Exec(
 			`INSERT INTO check_results (run_id, provider_id, model, vendor, status, correct, answer, latency_ms, error_msg, has_reasoning, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			runID, providerID, r.Model, r.Vendor, r.Status, r.Correct, r.Answer, r.LatencyMs, r.ErrorMsg, r.HasReasoning, ts,
@@ -286,6 +290,17 @@ func (s *Store) ApplyProviderCheckEx(runID string, providerID int64, results []C
 		); err != nil {
 			return fmt.Errorf("update provider %d status: %w", providerID, err)
 		}
+	}
+
+	// A station can finish its check even when the catalog fails or the quick run
+	// selects no models. Save that observation in the same transaction as its model rows.
+	if _, err := tx.Exec(`INSERT INTO latest_provider_checks(provider_id,run_id,checked_at,status,catalog_error,models_count,correct_count)
+		SELECT ?,id,?,?,?,?,? FROM check_runs WHERE id=? AND mode IN ('full','quick')
+		ON CONFLICT(provider_id) DO UPDATE SET run_id=excluded.run_id,checked_at=excluded.checked_at,status=excluded.status,
+		catalog_error=excluded.catalog_error,models_count=excluded.models_count,correct_count=excluded.correct_count
+		WHERE excluded.checked_at>=latest_provider_checks.checked_at`,
+		providerID, ts, providerStatus, lastError, len(results), correct, runID); err != nil {
+		return fmt.Errorf("save latest provider check %d: %w", providerID, err)
 	}
 
 	return tx.Commit()
@@ -650,12 +665,17 @@ func (s *Store) CheckRun(id string) (CheckRun, []CheckResultRow, error) {
 	if err := row.Scan(&run.ID, &run.Mode, &run.Status, &run.Trigger, &run.Summary, &run.StartedAt, &run.EndedAt, &run.Providers, &run.Models, &run.OK, &run.Correct); err != nil {
 		return run, nil, err
 	}
+	results, err := s.ProviderRunResults(run.ID, 0)
+	return run, results, err
+}
+
+// ProviderRunResults returns the model results for one station in a run, or all stations if providerID is zero.
+func (s *Store) ProviderRunResults(runID string, providerID int64) ([]CheckResultRow, error) {
 	rows, err := s.db.Query(`SELECT cr.id,cr.run_id,cr.provider_id,p.name,cr.model,cr.vendor,cr.status,cr.correct,COALESCE(cr.answer,''),cr.latency_ms,COALESCE(cr.error_msg,''),cr.has_reasoning,cr.checked_at
-	FROM check_results cr JOIN providers p ON cr.provider_id=p.id WHERE run_id=? ORDER BY p.name,cr.model`, run.ID)
+	FROM check_results cr JOIN providers p ON cr.provider_id=p.id WHERE cr.run_id=? AND (?=0 OR cr.provider_id=?) ORDER BY p.name,cr.model`, runID, providerID, providerID)
 	if err != nil {
-		return run, nil, err
+		return nil, err
 	}
 	defer rows.Close()
-	results, err := scanCheckResults(rows)
-	return run, results, err
+	return scanCheckResults(rows)
 }
