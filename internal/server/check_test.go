@@ -141,6 +141,53 @@ func TestTriggerSingleCheckSurvivesClientDisconnect(t *testing.T) {
 	}
 }
 
+func TestFullCheckWithOnlyNonChatModelsReplacesSnapshot(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			fmt.Fprint(w, `{"data":[{"id":"BAAI/bge-m3","kind":"embedding"},{"id":"cloudflare/clef","kind":"decision"}]}`)
+			return
+		}
+		if r.Method == http.MethodPost {
+			t.Errorf("unexpected inference request to %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+	st, err := store.New(filepath.Join(t.TempDir(), "relay-monitor.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "relay", BaseURL: upstream.URL + "/v1", APIKey: "k"}
+	id, err := st.BindProvider(p.Name, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertCheckRun("previous", "full", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	old := []store.CheckResultInput{{Model: "BAAI/bge-m3", Vendor: "Other", Status: "error", ErrorMsg: "HTTP 404"}}
+	if err := st.ApplyProviderCheckEx("previous", id, old, time.Now(), true, true, false, true, "down", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EndCheckRun("previous", "completed", 1, 1, 0, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(config.DefaultConfig(), st, &checker.Engine{Client: upstream.Client()}, []provider.Provider{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.RunCheckAndStore(context.Background(), []provider.Provider{p}, "manual", checker.ModeFull)
+	state, err := st.GetProviderByName(p.Name)
+	if err != nil || state.Status != noChatModelsStatus || state.LastError != "" || currentResultCount(t, st, p.Name) != 0 {
+		t.Fatalf("non-chat directory should replace the old snapshot: %+v, %v", state, err)
+	}
+	run, _, err := st.CheckRun("latest")
+	if err != nil || run.Status != "completed" || !strings.Contains(run.Summary, "无可巡检的对话模型") {
+		t.Fatalf("unexpected run result: %+v, %v", run, err)
+	}
+}
+
 // When a run really is partial, the summary must say so instead of rendering the
 // usual success line — the old handler reported "N/M correct" for a run whose
 // results it had just thrown away.

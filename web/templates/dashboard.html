@@ -6,26 +6,31 @@
 </div>
 <div class="provider-grid" id="provider-grid">
     {{range .Providers}}
+    {{$noChat := eq .Status "no-chat-models"}}
     <a href="/provider/{{pathSegment .Name}}" class="provider-card{{if .Pinned}} pinned{{end}}{{if .Disabled}} disabled{{end}}" data-name="{{.Name}}" data-url="{{.URL}}"{{if or .Disabled .RoutePaused}} style="opacity:0.5"{{end}}>
         <div class="provider-card-header">
             {{if .Pinned}}<span class="pin-icon" title="已置顶">&#9733;</span>{{end}}
-            {{if .Disabled}}<span style="font-size:0.7rem;color:var(--error);margin-right:4px" title="已禁用">&#9940;</span>{{else if .RoutePaused}}<span style="font-size:0.7rem;margin-right:4px" title="已停用路由（仍在巡检）">&#9208;</span>{{else}}<span class="status-dot status-{{.Status}}"></span>{{end}}
+            {{if .Disabled}}<span style="font-size:0.7rem;color:var(--error);margin-right:4px" title="已禁用">&#9940;</span>{{else if .RoutePaused}}<span style="font-size:0.7rem;margin-right:4px" title="已停用路由（仍在巡检）">&#9208;</span>{{else}}<span class="status-dot status-{{if $noChat}}unknown{{else}}{{.Status}}{{end}}"></span>{{end}}
             <span class="provider-name">{{.Name}}</span>
             {{if and .Platform (ne .Platform "unknown")}}<span class="platform-tag">{{.Platform}}</span>{{end}}
         </div>
         {{if .ErrorMsg}}<div class="provider-error">{{.ErrorMsg}}</div>{{end}}
         <div class="provider-stats">
+            {{if $noChat}}<span>无可巡检的对话模型</span>{{else}}
             <span><span class="stat-value">{{.ModelsOK}}/{{.ModelsTotal}}</span> 正确</span>
             <span>延迟 <span class="stat-value">{{if .AvgLatencyMs}}{{printf "%.1f" .AvgLatencyMs}}s{{else}}-{{end}}</span></span>
             <span>检测 <span class="stat-value{{if .CheckedWarn}} text-err{{end}}">{{.CheckedLabel}}{{if .CheckedWarn}} &#9888;{{end}}</span></span>
+            {{end}}
             {{if .Balance}}<span title="{{if .LowBalance}}余额偏低 · {{end}}上次成功查询 {{relTime .BalanceUpdated}}">余额 <span class="stat-value{{if .LowBalance}} low-balance{{end}}">${{printf "%.2f" (deref .Balance)}}</span></span>{{end}}{{if and .HasAccessToken .BalanceError}}<span class="text-err">{{.BalanceError}}</span>{{end}}
         </div>
         <div style="display:flex;align-items:center;gap:8px;margin-top:4px">
             {{if .Note}}<span class="provider-note" style="flex:1">{{.Note}}</span>{{end}}
+            {{if not $noChat}}
             <div class="health-badge {{if ge .Health 80}}health-good{{else if ge .Health 50}}health-warn{{else}}health-bad{{end}}" style="margin-left:auto">
                 {{.Health}}
             </div>
             <span class="health-label">健康分</span>
+            {{end}}
         </div>
     </a>
     {{end}}

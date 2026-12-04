@@ -47,6 +47,8 @@ type capabilityProbeTarget struct {
 	Demand            provider.ModelDemand
 }
 
+const noChatModelsStatus = "no-chat-models"
+
 type providerRunSummary struct {
 	Models   int
 	OK       int
@@ -431,6 +433,9 @@ func authoritativeProviderState(mode checker.CheckMode, pr *checker.ProviderResu
 //   - transient provider failure: leave the snapshot intact (likely a blip).
 func (s *Server) persistProviderResult(runID string, pid int64, pr *checker.ProviderResult, mode checker.CheckMode, checkedAt time.Time) (providerRunSummary, bool, error) {
 	summary := summarizeProviderResults(pr.Results, pr.Error)
+	if pr.NoChatModels {
+		summary.Status = noChatModelsStatus
+	}
 	replaceCurrent, updateProvider := authoritativeProviderState(mode, pr)
 	clearCurrent := mode == checker.ModeFull && pr.ClearSnapshot
 	isComplete := replaceCurrent && pr.Error == "" && len(pr.Results) == pr.ModelsPlanned
@@ -740,6 +745,8 @@ func singleCheckSummaryText(name string, pr *checker.ProviderResult, summary pro
 	switch {
 	case summary.ErrorMsg != "":
 		return fmt.Sprintf("%s: %s", name, summary.ErrorMsg)
+	case summary.Status == noChatModelsStatus:
+		return fmt.Sprintf("%s: 模型目录可访问，无可巡检的对话模型", name)
 	case len(pr.Results) == 0:
 		return fmt.Sprintf("%s: 无可用模型", name)
 	case !adopted:

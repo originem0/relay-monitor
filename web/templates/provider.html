@@ -2,14 +2,19 @@
 {{define "content"}}
 <a href="/" class="back-link">&larr; 返回总览</a>
 
+{{$noChat := eq .Provider.Status "no-chat-models"}}
 <div class="provider-header">
     <h1>{{.Provider.Name}}</h1>
     {{if .Provider.Disabled}}<span class="status-badge status-unknown" style="background:var(--error);color:#fff">已禁用</span>{{end}}
     {{if .Provider.RoutePaused}}<span class="status-badge status-unknown" style="background:#c2410c;color:#fff" title="不参与代理路由，但仍在巡检监控">已停用路由</span>{{end}}
+    {{if $noChat}}
+    <span class="status-badge status-unknown" title="已成功读取模型目录">无可巡检的对话模型</span>
+    {{else}}
     <span class="status-badge status-{{.Provider.Status}}">{{.Provider.Status}}</span>
     <div class="health-badge {{if ge .Provider.Health 80}}health-good{{else if ge .Provider.Health 50}}health-warn{{else}}health-bad{{end}}">
         {{.Provider.Health}}
     </div>
+    {{end}}
     <button type="button" class="btn btn-sm"
             id="btn-test-provider"
             {{if .Provider.Disabled}}disabled aria-describedby="check-feedback"{{else}}
@@ -135,6 +140,7 @@
     </form>
 </details>
 
+{{if not $noChat}}
 {{if .Provider.ResultsRunID}}
 <p class="text-dim mb-2">模型表更新于 {{.Provider.ResultsAt.Local.Format "01-02 15:04:05"}} · <a href="/checks/{{.Provider.ResultsRunID}}">查看本轮检测</a></p>
 {{end}}
@@ -166,6 +172,7 @@
         </tbody>
     </table>
 </div>
+{{end}}
 <script>
 (() => {
     const checkFeedback = document.getElementById('check-feedback');

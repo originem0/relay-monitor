@@ -92,3 +92,34 @@ func TestTestProviderWithoutCapPlansEveryModel(t *testing.T) {
 		t.Fatalf("upstream received %d chat requests, want %d", len(*asked), len(models))
 	}
 }
+
+func TestTestProviderSkipsNonChatCatalogKinds(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			if r.Header.Get("anthropic-version") != "" {
+				fmt.Fprint(w, `{"data":[{"id":"cloudflare/clef","kind":"decision"},{"id":"BAAI/bge-m3"}]}`)
+				return
+			}
+			fmt.Fprint(w, `{"data":[{"id":"cloudflare/clef"},{"id":"BAAI/bge-m3","kind":" Embedding "},{"id":"legacy-embedding"},{"id":"legacy-chat","kind":123}]}`)
+			return
+		}
+		var body struct{ Model string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "legacy-chat" || r.URL.Path != "/v1/responses" {
+			t.Errorf("unexpected chat probe for %q at %s: %v", body.Model, r.URL.Path, err)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, `{"output":[{"type":"message","content":[{"type":"output_text","text":"42"}]}]}`)
+	}))
+	defer upstream.Close()
+	eng := &Engine{Client: upstream.Client()}
+	p := provider.Provider{Name: "relay", BaseURL: upstream.URL + "/v1", APIKey: "k", ClientMode: provider.ClientModeAuto}
+	models, err := eng.FetchModels(context.Background(), p.BaseURL, p.APIKey, p.ClientProfile())
+	if err != nil || len(models) != 4 {
+		t.Fatalf("catalogue listing lost IDs: %v, %v", models, err)
+	}
+	result := eng.TestProvider(context.Background(), p, ModeFull, func(string) {})
+	if result.Error != "" || result.ModelsFound != 1 || len(result.Results) != 1 || result.Results[0].Model != "legacy-chat" {
+		t.Fatalf("unexpected tested models: %+v", result)
+	}
+}

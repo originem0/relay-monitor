@@ -66,6 +66,7 @@ type ProviderResult struct {
 	// ModelsFound for an uncapped full check; smaller under quick mode or a
 	// per-provider cap. Completeness is measured against this.
 	ClearSnapshot bool         `json:"-"`
+	NoChatModels  bool         `json:"-"`
 	ModelsPlanned int          `json:"models_planned"`
 	Error         string       `json:"error,omitempty"`
 	Results       []TestResult `json:"results"`

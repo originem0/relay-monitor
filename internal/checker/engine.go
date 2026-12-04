@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -53,20 +55,37 @@ func clearsCatalog(err error) bool {
 	return errors.As(err, &e) && e.Clear
 }
 
-// FetchModels discovers available models via /v1/models.
-// Retries up to 3 times, but not for 401/403/404.
+// modelCatalog maps model IDs to whether the upstream declares a non-chat kind.
+type modelCatalog map[string]bool
+
+func (c modelCatalog) chatModels() []string {
+	var models []string
+	for id, nonChat := range c {
+		if !nonChat && !provider.ShouldSkip(id) {
+			models = append(models, id)
+		}
+	}
+	sort.Strings(models)
+	return models
+}
+
+// FetchModels lists all available model IDs via /v1/models.
 func (e *Engine) FetchModels(ctx context.Context, baseURL, apiKey string, profile clientprofile.Config) ([]string, error) {
+	catalog, err := e.fetchModelCatalog(ctx, baseURL, apiKey, profile)
+	return slices.Sorted(maps.Keys(catalog)), err
+}
+
+func (e *Engine) fetchModelCatalog(ctx context.Context, baseURL, apiKey string, profile clientprofile.Config) (modelCatalog, error) {
 	if clientprofile.NormalizeMode(profile.Mode) == clientprofile.ModeAuto {
 		// Some CC/CX relays expose a different model catalog to each official
 		// client. Fetch both identities or auto mode would silently lose one
 		// family before per-model protocol selection even runs.
-		seen := make(map[string]bool)
-		var merged []string
+		merged := make(modelCatalog)
 		var failures []string
 		allPersistent := true
 		type catalogResult struct {
 			mode   string
-			models []string
+			models modelCatalog
 			err    error
 		}
 		results := make(chan catalogResult, 2)
@@ -83,14 +102,11 @@ func (e *Engine) FetchModels(ctx context.Context, baseURL, apiKey string, profil
 				allPersistent = allPersistent && clearsCatalog(result.err)
 				continue
 			}
-			for _, model := range result.models {
-				if !seen[model] {
-					seen[model] = true
-					merged = append(merged, model)
-				}
+			for id, nonChat := range result.models {
+				// One client may omit metadata that the other returns for the same ID.
+				merged[id] = merged[id] || nonChat
 			}
 		}
-		sort.Strings(merged)
 		if len(failures) > 0 {
 			sort.Strings(failures)
 			return merged, &CatalogError{Reason: strings.Join(failures, "; "), Clear: len(failures) == 2 && allPersistent}
@@ -100,7 +116,7 @@ func (e *Engine) FetchModels(ctx context.Context, baseURL, apiKey string, profil
 	return e.fetchModels(ctx, baseURL, apiKey, profile)
 }
 
-func (e *Engine) fetchModels(ctx context.Context, baseURL, apiKey string, profile clientprofile.Config) ([]string, error) {
+func (e *Engine) fetchModels(ctx context.Context, baseURL, apiKey string, profile clientprofile.Config) (modelCatalog, error) {
 	url := strings.TrimRight(baseURL, "/") + "/models"
 
 	// Bound model-list discovery so a dead station (DNS/SSL/refused/no response)
@@ -143,7 +159,8 @@ func (e *Engine) fetchModels(ctx context.Context, baseURL, apiKey string, profil
 		if resp.StatusCode == http.StatusOK {
 			var data struct {
 				Data []struct {
-					ID string `json:"id"`
+					ID   string          `json:"id"`
+					Kind json.RawMessage `json:"kind"`
 				} `json:"data"`
 			}
 			if err := json.Unmarshal(body, &data); err != nil {
@@ -152,19 +169,25 @@ func (e *Engine) fetchModels(ctx context.Context, baseURL, apiKey string, profil
 			if len(data.Data) == 0 {
 				return nil, &CatalogError{Reason: "models list empty", Clear: true}
 			}
-			models := make([]string, 0, len(data.Data))
-			seen := make(map[string]bool)
+			models := make(modelCatalog, len(data.Data))
 			for _, m := range data.Data {
 				id := strings.TrimSpace(m.ID)
-				if id != "" && !seen[id] {
-					models = append(models, id)
-					seen[id] = true
+				if id == "" {
+					continue
 				}
+				// Optional or non-string metadata must not invalidate a usable model ID.
+				var kind string
+				_ = json.Unmarshal(m.Kind, &kind)
+				nonChat := false
+				switch strings.ToLower(strings.TrimSpace(kind)) {
+				case "embedding", "embeddings", "rerank", "reranker", "decision":
+					nonChat = true
+				}
+				models[id] = models[id] || nonChat
 			}
 			if len(models) == 0 {
 				return nil, &CatalogError{Reason: "catalog has no valid model IDs"}
 			}
-			sort.Strings(models)
 			return models, nil
 		}
 
@@ -281,24 +304,23 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 		BaseURL:  p.BaseURL,
 	}
 
-	allModels, err := e.FetchModels(ctx, p.BaseURL, p.APIKey, p.ClientProfile())
+	catalog, err := e.fetchModelCatalog(ctx, p.BaseURL, p.APIKey, p.ClientProfile())
 	if err != nil {
 		result.Error = err.Error()
 		result.ClearSnapshot = clearsCatalog(err)
 		logFn(fmt.Sprintf("%s: %s", p.Name, err))
-		if len(allModels) == 0 {
+		if len(catalog) == 0 {
 			return result
 		}
 	}
 
-	// Filter non-chat models
-	var filtered []string
-	for _, m := range allModels {
-		if !provider.ShouldSkip(m) {
-			filtered = append(filtered, m)
-		}
-	}
+	filtered := catalog.chatModels()
 	result.ModelsFound = len(filtered)
+	if err == nil && len(filtered) == 0 {
+		result.NoChatModels = true
+		logFn(fmt.Sprintf("%s: model catalogue is reachable, no chat models to check", p.Name))
+		return result
+	}
 
 	// Preserve active models under the cap, then distribute the remaining budget
 	// across vendors. With no traffic or watch list, quick checks use flagships.

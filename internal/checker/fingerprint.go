@@ -206,19 +206,13 @@ const fingerprintModelsPerVendor = 3
 // Returns results for each model tested.
 func (e *Engine) RunFingerprintAll(ctx context.Context, p provider.Provider, logFn func(string)) []*FingerprintResult {
 	ctx = provider.WithOutboundProxy(ctx, p.UseOutboundProxy)
-	models, err := e.FetchModels(ctx, p.BaseURL, p.APIKey, p.ClientProfile())
+	catalog, err := e.fetchModelCatalog(ctx, p.BaseURL, p.APIKey, p.ClientProfile())
 	if err != nil {
 		logFn(fmt.Sprintf("[fingerprint] %s: failed to fetch models: %v", p.Name, err))
 		return nil
 	}
 
-	var filtered []string
-	for _, m := range models {
-		if !provider.ShouldSkip(m) {
-			filtered = append(filtered, m)
-		}
-	}
-
+	filtered := catalog.chatModels()
 	targets := provider.PickTopModelsPerVendor(filtered, fingerprintModelsPerVendor)
 	logFn(fmt.Sprintf("[fingerprint] %s: %d models, testing %d top targets (%d per vendor)", p.Name, len(filtered), len(targets), fingerprintModelsPerVendor))
 
