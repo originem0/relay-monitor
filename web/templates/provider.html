@@ -55,6 +55,70 @@
 
 <p class="text-dim mb-2">{{.Provider.URL}}</p>
 
+<details id="provider-diagnostics" class="provider-advanced"{{if .Provider.CatalogFailures}} open{{end}}>
+    <summary>巡检诊断</summary>
+    <div class="detail-box">
+        <p><strong>模型目录请求</strong> <code>GET {{.Provider.CatalogEndpoint}}</code></p>
+        <p><strong>当前出站</strong> {{if .Provider.UseOutboundProxy}}使用代理访问{{if not .Provider.OutboundProxyAvailable}}（服务端尚未配置）{{end}}{{else}}直连{{end}}</p>
+        {{if .Provider.CatalogFailures}}
+        <p><strong>模型目录读取异常</strong>
+            {{if .Provider.CatalogRunID}}· {{.Provider.CatalogRunAt.Local.Format "01-02 15:04:05"}} · <a href="/checks/{{.Provider.CatalogRunID}}">查看本轮巡检</a>
+            {{else if not .Provider.StateUpdatedAt.IsZero}}· 状态更新于 {{.Provider.StateUpdatedAt.Local.Format "01-02 15:04:05"}}{{end}}
+        </p>
+        <div class="table-wrap">
+            <table class="detail-table">
+                <thead><tr><th>客户端模式</th><th>HTTP 状态</th><th>报错</th></tr></thead>
+                <tbody>{{range .Provider.CatalogFailures}}
+                    <tr>
+                        <td>{{if eq .Mode "claude_code"}}Claude Code{{else if eq .Mode "codex"}}Codex CLI{{else if eq .Mode "auto"}}自动{{else}}普通 OpenAI 兼容{{end}}</td>
+                        <td>{{if .Status}}{{.Status}}{{else}}—{{end}}</td>
+                        <td>{{.Message}}</td>
+                    </tr>
+                {{end}}</tbody>
+            </table>
+        </div>
+        {{else if $noChat}}
+        <p>模型目录已读取，目录里没有可巡检的对话模型。</p>
+        {{else if .Provider.ResultsRunID}}
+        <p>模型目录已读取，模型调用结果及时间见下方表格。</p>
+        {{else}}
+        <p class="text-dim">暂无已保存的全量巡检结果。</p>
+        {{end}}
+
+        {{$comparison := .Provider.ClientComparison}}
+        <details{{if $comparison.Result}} open{{end}}>
+            <summary>官方客户端对照</summary>
+            <p class="text-dim mb-2">记录你在本地官方 CLI 的实测结果。对照时核对 Base URL、Key 和出站方式。</p>
+            {{if $comparison.Result}}<p class="text-dim mb-2">记录于 {{$comparison.RecordedAt.Local.Format "01-02 15:04:05"}}</p>{{end}}
+            <form class="provider-form" method="post" action="/api/v1/providers/{{pathSegment .Provider.Name}}/client-comparison"
+                  hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/client-comparison" hx-swap="none">
+                <div class="form-group">
+                    <label for="comparison-client">本地客户端（可选）</label>
+                    <select id="comparison-client" name="client">
+                        <option value="">未注明</option>
+                        <option value="codex"{{if eq $comparison.Client "codex"}} selected{{end}}>Codex CLI</option>
+                        <option value="claude_code"{{if eq $comparison.Client "claude_code"}} selected{{end}}>Claude Code</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="comparison-model">模型 ID（可选）</label>
+                    <input id="comparison-model" type="text" name="model" value="{{$comparison.Model}}" maxlength="512">
+                </div>
+                <div class="form-group">
+                    <label for="comparison-result">本地结果</label>
+                    <select id="comparison-result" name="result">
+                        <option value="">未记录</option>
+                        <option value="available"{{if eq $comparison.Result "available"}} selected{{end}}>可调用</option>
+                        <option value="auth_error"{{if eq $comparison.Result "auth_error"}} selected{{end}}>鉴权失败（401 或 403）</option>
+                        <option value="other_error"{{if eq $comparison.Result "other_error"}} selected{{end}}>其他失败</option>
+                    </select>
+                </div>
+                <button class="btn btn-sm" type="submit">保存本地结果</button>
+            </form>
+        </details>
+    </div>
+</details>
+
 <!-- 备注 -->
 <div style="margin-bottom:16px;display:flex;align-items:center;gap:8px">
     <form style="display:flex;gap:8px;align-items:center;flex:1;max-width:500px"

@@ -29,6 +29,74 @@ func TestNewParsesClientModeTemplates(t *testing.T) {
 	}
 }
 
+func TestProviderShowsSavedDiagnosticsAndRecordsLocalClientResult(t *testing.T) {
+	var upstreamRequests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamRequests.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	st, err := store.New(filepath.Join(dir, "monitor.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "Agent Router", BaseURL: upstream.URL + "/v1", APIKey: "sample-private-key", ClientMode: provider.ClientModeAuto, UseOutboundProxy: true}
+	id, err := st.BindProvider(p.Name, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const run = "directory-failed"
+	message := "claude_code: Auth failed (401): unauthorized client detected; codex: Auth failed (401): invalid token " + p.APIKey
+	if err := st.InsertCheckRun(run, "full", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ApplyProviderCheckEx(run, id, nil, time.Now(), false, false, true, true, "error", 0, message); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EndCheckRun(run, "completed", 1, 0, 0, 0, p.Name+": "+message); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.AdminPassword = "test-admin"
+	cfg.ProvidersFile = filepath.Join(dir, "providers.json")
+	cfg.OutboundProxyURL = "http://127.0.0.1:10809"
+	srv, err := New(cfg, st, &checker.Engine{Client: upstream.Client()}, []provider.Provider{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.handler()
+	request := func(method, path string, values url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(values.Encode()))
+		req.SetBasicAuth("admin", cfg.AdminPassword)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	path := "/provider/" + url.PathEscape(p.Name)
+	page := request(http.MethodGet, path, nil)
+	body := page.Body.String()
+	if page.Code != http.StatusOK || strings.Count(body, "<td>401</td>") != 2 || strings.Contains(body, p.APIKey) ||
+		!strings.Contains(body, "GET "+upstream.URL+"/v1/models") || !strings.Contains(body, `href="/checks/`+run+`"`) ||
+		!strings.Contains(body, "unauthorized client detected") || !strings.Contains(body, "invalid token [redacted]") {
+		t.Fatal("provider page must show both saved 401s and their source with credentials redacted")
+	}
+
+	comparePath := "/api/v1/providers/" + url.PathEscape(p.Name) + "/client-comparison"
+	if rec := request(http.MethodPost, comparePath, url.Values{"client": {"codex"}, "model": {"gpt-test"}, "result": {"available"}}); rec.Code != http.StatusOK {
+		t.Fatalf("save local comparison: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodPost, "/api/v1/providers/"+url.PathEscape(p.Name)+"/note", url.Values{"note": {"unrelated"}}); rec.Code != http.StatusOK {
+		t.Fatalf("save provider after recording comparison: %d %s", rec.Code, rec.Body.String())
+	}
+	body = request(http.MethodGet, path, nil).Body.String()
+	if !strings.Contains(body, `value="available" selected`) || !strings.Contains(body, `value="gpt-test"`) || upstreamRequests.Load() != 0 {
+		t.Fatal("showing diagnostics or recording a local result must rely on local state")
+	}
+}
+
 func TestProviderLoadsNonChatModelsOnDemand(t *testing.T) {
 	var reads atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

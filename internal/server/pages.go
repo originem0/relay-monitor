@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -384,6 +385,44 @@ func (s *Server) handleNonChatModels(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var catalogStatus = regexp.MustCompile(`^(?:Auth failed \(|Permission denied \(|Endpoint not found \(|Rate limited \(|Server error \(|HTTP )([1-5][0-9]{2})(?:[):]|$)`)
+
+func savedCatalogFailures(p provider.Provider, message string) []providerCatalogFailure {
+	if message == "" {
+		return nil
+	}
+	failure := func(mode, text string) providerCatalogFailure {
+		row := providerCatalogFailure{Mode: mode, Message: text}
+		if match := catalogStatus.FindStringSubmatch(text); len(match) != 0 {
+			row.Status = match[1]
+		} else if strings.HasPrefix(text, "parse models JSON: ") || text == "models list empty" || text == "catalog has no valid model IDs" {
+			row.Status = "200"
+		}
+		for _, credential := range []string{p.APIKey, p.AccessToken} {
+			if credential != "" {
+				row.Message = strings.ReplaceAll(row.Message, credential, "[redacted]")
+			}
+		}
+		return row
+	}
+	mode := provider.NormalizeClientMode(p.ClientMode)
+	if mode == provider.ClientModeAuto {
+		// Saved auto-mode errors list the failed branches in this order.
+		if text, ok := strings.CutPrefix(message, "claude_code: "); ok {
+			claude, codex, both := strings.Cut(text, "; codex: ")
+			rows := []providerCatalogFailure{failure(provider.ClientModeClaudeCode, claude)}
+			if both {
+				rows = append(rows, failure(provider.ClientModeCodex, codex))
+			}
+			return rows
+		}
+		if text, ok := strings.CutPrefix(message, "codex: "); ok {
+			return []providerCatalogFailure{failure(provider.ClientModeCodex, text)}
+		}
+	}
+	return []providerCatalogFailure{failure(mode, message)}
+}
+
 func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	provMeta := s.findProvider(name)
@@ -420,6 +459,19 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 		RoutePaused:            provMeta.RoutePaused,
 		UseOutboundProxy:       provMeta.UseOutboundProxy,
 		OutboundProxyAvailable: s.cfg.OutboundProxyURL != "",
+		CatalogEndpoint:        strings.TrimRight(dp.BaseURL, "/") + "/models",
+		CatalogFailures:        savedCatalogFailures(*provMeta, dp.LastError),
+		StateUpdatedAt:         dp.UpdatedAt,
+	}
+	if dp.LastError != "" {
+		runID, endedAt, err := s.store.FindProviderFailureRun(name, dp.LastError, dp.UpdatedAt)
+		if err == nil {
+			data.Provider.CatalogRunID = runID
+			data.Provider.CatalogRunAt = endedAt
+		}
+	}
+	if comparison := provMeta.ClientComparison; comparison.Result != "" && comparison.EvidenceKey == provMeta.EvidenceKey() {
+		data.Provider.ClientComparison = comparison
 	}
 	if data.Provider.HasAccessToken && dp.LastBalance != nil {
 		data.Provider.Balance = fmt.Sprintf("$%.2f", *dp.LastBalance/provMeta.QuotaUnit())

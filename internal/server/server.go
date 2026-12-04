@@ -204,6 +204,12 @@ type ModelProviderRow struct {
 	CheckedAt    time.Time
 }
 
+type providerCatalogFailure struct {
+	Mode    string
+	Status  string
+	Message string
+}
+
 type providerDetail struct {
 	Name                   string
 	Status                 string
@@ -229,6 +235,12 @@ type providerDetail struct {
 	OutboundProxyAvailable bool
 	ResultsRunID           string
 	ResultsAt              time.Time
+	CatalogEndpoint        string
+	CatalogFailures        []providerCatalogFailure
+	StateUpdatedAt         time.Time
+	CatalogRunID           string
+	CatalogRunAt           time.Time
+	ClientComparison       provider.ClientComparison
 }
 
 type pageData struct {
@@ -355,6 +367,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/providers/{name}/disable", s.handleToggleDisable)
 	mux.HandleFunc("POST /api/v1/providers/{name}/pause", s.handleTogglePause)
 	mux.HandleFunc("POST /api/v1/providers/{name}/note", s.handleUpdateNote)
+	mux.HandleFunc("POST /api/v1/providers/{name}/client-comparison", s.handleClientComparison)
 	mux.HandleFunc("POST /api/v1/providers/{name}/edit", s.handleEditProvider)
 	mux.HandleFunc("GET /api/v1/status", s.handleGetStatus)
 	mux.HandleFunc("GET /api/v1/sse", s.sseHub.HandleSSE)

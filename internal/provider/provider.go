@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"relay-monitor/internal/clientprofile"
 )
@@ -33,6 +34,17 @@ type Provider struct {
 	Disabled            bool    `json:"disabled,omitempty"`     // skip checks AND routing when true (full stop)
 	RoutePaused         bool    `json:"route_paused,omitempty"` // skip routing only; keep probing so recovery stays monitored
 	UseOutboundProxy    bool    `json:"use_outbound_proxy,omitempty"`
+
+	ClientComparison ClientComparison `json:"client_comparison,omitzero"`
+}
+
+// ClientComparison is an operator's observation from an official client.
+type ClientComparison struct {
+	Client      string    `json:"client"`
+	Model       string    `json:"model,omitempty"`
+	Result      string    `json:"result"`
+	RecordedAt  time.Time `json:"recorded_at"`
+	EvidenceKey string    `json:"evidence_key"`
 }
 
 type outboundProxyKey struct{}

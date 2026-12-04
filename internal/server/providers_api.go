@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"relay-monitor/internal/checker"
 	"relay-monitor/internal/clientprofile"
@@ -340,6 +341,34 @@ func (s *Server) handleUpdateNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.changeProvider(w, r, false, func(p *provider.Provider) { p.Note = r.PostForm.Get("note") })
+}
+
+func (s *Server) handleClientComparison(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil || !r.PostForm.Has("result") {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	result := r.PostForm.Get("result")
+	if result != "" && result != "available" && result != "auth_error" && result != "other_error" {
+		http.Error(w, "invalid client result", http.StatusBadRequest)
+		return
+	}
+	client := r.PostForm.Get("client")
+	model := strings.TrimSpace(r.PostForm.Get("model"))
+	if result != "" && ((client != "" && client != provider.ClientModeCodex && client != provider.ClientModeClaudeCode) || len(model) > 512) {
+		http.Error(w, "本地客户端或模型 ID 无效", http.StatusBadRequest)
+		return
+	}
+	s.changeProvider(w, r, false, func(p *provider.Provider) {
+		if result == "" {
+			p.ClientComparison = provider.ClientComparison{}
+			return
+		}
+		p.ClientComparison = provider.ClientComparison{
+			Client: client, Model: model, Result: result,
+			RecordedAt: time.Now().UTC(), EvidenceKey: p.EvidenceKey(),
+		}
+	})
 }
 
 func (s *Server) handleEditProvider(w http.ResponseWriter, r *http.Request) {

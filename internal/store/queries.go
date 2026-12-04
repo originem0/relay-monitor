@@ -628,6 +628,16 @@ type CheckRun struct {
 	Providers, Models, OK, Correct     int
 }
 
+// FindProviderFailureRun links a saved catalog failure to a matching single-station run.
+func (s *Store) FindProviderFailureRun(name, message string, stateUpdatedAt time.Time) (string, time.Time, error) {
+	var id string
+	var endedAt time.Time
+	err := s.db.QueryRow(`SELECT id, ended_at FROM check_runs
+		WHERE mode='full' AND providers_count=1 AND summary=? AND ended_at>=?
+		ORDER BY ended_at DESC, rowid DESC LIMIT 1`, name+": "+message, sqliteTime(stateUpdatedAt)).Scan(&id, &endedAt)
+	return id, endedAt, err
+}
+
 func (s *Store) CheckRun(id string) (CheckRun, []CheckResultRow, error) {
 	var run CheckRun
 	query := `SELECT id,mode,status,trigger_type,COALESCE(summary,''),started_at,ended_at,providers_count,models_count,ok_count,correct_count FROM check_runs`
