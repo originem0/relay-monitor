@@ -43,7 +43,29 @@ func TestRebuildAndSelectBasic(t *testing.T) {
 	}
 }
 
-func TestRebuildFiltersIncorrect(t *testing.T) {
+func TestRebuildSkipsKnownNonChatModelsFromOldSnapshots(t *testing.T) {
+	rt := NewRoutingTable()
+	results := []store.CheckResultRow{
+		{ProviderID: 1, ProviderName: "relay", Model: "gpt-image-2.6", Vendor: "OpenAI", Status: "ok", Correct: true, LatencyMs: 100},
+		{ProviderID: 1, ProviderName: "relay", Model: "BAAI/bge-m3", Vendor: "BAAI", Status: "ok", Correct: true, LatencyMs: 100},
+		{ProviderID: 1, ProviderName: "relay", Model: "gpt-5.6-luna", Vendor: "OpenAI", Status: "ok", Correct: true, LatencyMs: 100},
+	}
+	dbProviders := []store.ProviderRow{{ID: 1, Name: "relay", BaseURL: "https://relay.example/v1", Status: "ok", Health: 100, APIFormat: "chat"}}
+	memProviders := []provider.Provider{{Name: "relay", BaseURL: "https://relay.example/v1", APIKey: "key"}}
+
+	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
+
+	for _, model := range []string{"gpt-image-2.6", "BAAI/bge-m3"} {
+		if got := rt.Select(model, "chat", RequestRequirements{}, nil, nil); len(got) != 0 {
+			t.Errorf("non-chat model %q has %d routable candidates", model, len(got))
+		}
+	}
+	if got := rt.Select("gpt-5.6-luna", "chat", RequestRequirements{}, nil, nil); len(got) != 1 {
+		t.Fatalf("chat model candidates = %d, want 1", len(got))
+	}
+}
+
+func TestRebuildKeepsSuccessfulButIncorrectModelAsLowPriorityFallback(t *testing.T) {
 	rt := NewRoutingTable()
 	results := []store.CheckResultRow{
 		{ProviderID: 1, ProviderName: "good", Model: "m1", Vendor: "v", Status: "ok", Correct: true, LatencyMs: 1000},
@@ -61,11 +83,14 @@ func TestRebuildFiltersIncorrect(t *testing.T) {
 	rt.Rebuild(results, dbProviders, memProviders, nil, nil)
 
 	candidates := rt.Select("m1", "chat", RequestRequirements{}, nil, nil)
-	if len(candidates) != 1 {
-		t.Fatalf("got %d candidates, want 1 (incorrect filtered)", len(candidates))
+	if len(candidates) != 2 {
+		t.Fatalf("got %d candidates, want 2 (incorrect sample remains a fallback)", len(candidates))
 	}
 	if candidates[0].ProviderName != "good" {
 		t.Errorf("candidate = %s, want good", candidates[0].ProviderName)
+	}
+	if candidates[1].ProviderName != "bad" || candidates[1].Score >= candidates[0].Score {
+		t.Errorf("incorrect sample should remain a lower-scored fallback, got %+v", candidates)
 	}
 }
 
@@ -734,8 +759,8 @@ func TestScoreBreakdownPopulated(t *testing.T) {
 		t.Error("priority multiplier should be non-zero (default 1.0)")
 	}
 
-	// Verify base score is correctly computed: 0.4*latency + 0.3*health + 0.3*fp
-	expected := (0.4*bd.LatencyScore + 0.3*bd.HealthScore) / 0.7
+	// Fingerprint-free scores use the same 45/45 latency and health weights.
+	expected := 0.45*bd.LatencyScore + 0.45*bd.HealthScore
 	if abs(bd.BaseScore-expected) > 0.001 {
 		t.Errorf("base score %.3f doesn't match formula (expected %.3f)", bd.BaseScore, expected)
 	}

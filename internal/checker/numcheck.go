@@ -9,9 +9,14 @@ import (
 
 var numRe = regexp.MustCompile(`-?\d+\.?\d*`)
 
+func hasNumericAnswer(text string) bool {
+	clean := strings.TrimSpace(text)
+	return numRe.MatchString(clean) && !strings.HasPrefix(clean, "[") && !strings.Contains(clean, "://")
+}
+
 // CheckNum compares the numerical answer to the expected value.
 func CheckNum(text string, expected float64, tol float64) bool {
-	if text == "" || strings.HasPrefix(strings.TrimSpace(text), "[") {
+	if !hasNumericAnswer(text) {
 		return false
 	}
 	clean := strings.TrimSpace(text)

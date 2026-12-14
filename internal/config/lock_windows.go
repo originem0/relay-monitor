@@ -13,3 +13,5 @@ func lockFile(f *os.File) error {
 	}
 	return err
 }
+
+func syncDirectory(string) error { return nil }

@@ -58,6 +58,15 @@ func NewBreakers() *Breakers {
 	return &Breakers{}
 }
 
+func (b *Breakers) ResetProvider(providerID int64) {
+	b.entries.Range(func(key, _ any) bool {
+		if key.(routeKey).ProviderID == providerID {
+			b.entries.Delete(key)
+		}
+		return true
+	})
+}
+
 func (b *Breakers) getOrCreate(key routeKey) *breakerEntry {
 	k := key
 	if v, ok := b.entries.Load(k); ok {

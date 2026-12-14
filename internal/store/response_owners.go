@@ -32,3 +32,8 @@ func (s *Store) ResponseOwner(id string) (ResponseOwner, bool, error) {
 	}
 	return owner, err == nil, err
 }
+
+func (s *Store) ForgetResponse(id string) error {
+	_, err := s.db.Exec("DELETE FROM response_owners WHERE id_hash=?", responseHash(id))
+	return err
+}

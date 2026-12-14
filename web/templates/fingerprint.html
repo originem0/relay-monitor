@@ -1,17 +1,34 @@
 {{template "layout.html" .}}
 {{define "content"}}
-<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
-    <h2>能力回归</h2>
-    <div style="display:flex;gap:10px;align-items:center">
-        <button class="btn btn-primary" id="fp-btn" hx-post="/api/v1/fingerprint/trigger" hx-swap="none"
-                hx-on::after-request="if(event.detail.xhr.status===409){var b=document.getElementById('fp-btn');b.textContent='检测正在进行中...';b.disabled=true;setTimeout(function(){b.textContent='运行能力回归';b.disabled=false},3000)}">运行能力回归</button>
+<header class="overview-head">
+    <div>
+        <h1>能力回归</h1>
+        <p>最近 48 小时内，每站只取上次巡检答对的模型，最多 3 个。不会重新读取目录。</p>
     </div>
-</div>
-
-<details class="fingerprint-info" open>
+    <button class="btn btn-primary" id="fp-btn" hx-post="/api/v1/fingerprint/trigger" hx-swap="none"
+            hx-confirm="按当前计划最多发出 {{.MaxRequests}} 次请求，会产生上游用量。继续吗？"
+            hx-disabled-elt="this" {{if or .IsChecking (not .Plan.Models)}}disabled{{end}}>运行能力回归</button>
+</header>
+<details class="fingerprint-info">
+    <summary>入选 {{.Plan.Selected}} / {{len .Plan.Stations}} 站 · {{.Plan.Models}} 个模型 · 最多 {{.MaxRequests}} 次请求 · 查看名单和跳过原因</summary>
+    <div class="info-body">每个模型最多 10 道题和 1 次自述。门槛题答错就结束该模型，请求失败则停止本站本轮回归。旧记录未保存协议时沿用原配置。</div>
+    <div class="table-wrap"><table>
+        <thead><tr><th>站点</th><th>入选模型和实测协议</th></tr></thead>
+        <tbody>
+            {{range .Plan.Stations}}{{if not .Skip}}
+            <tr><td><a href="/provider/{{pathSegment .Name}}">{{.Name}}</a></td>
+                <td>{{range .Targets}}<div>{{.Model}} · {{if .Format}}{{wire .Format}}{{else}}按配置{{end}}</div>{{end}}</td></tr>
+            {{end}}{{end}}
+            {{range .Plan.Stations}}{{if .Skip}}
+            <tr><td><a href="/provider/{{pathSegment .Name}}">{{.Name}}</a></td><td class="text-dim">跳过 · {{.Skip}}</td></tr>
+            {{end}}{{end}}
+        </tbody>
+    </table></div>
+</details>
+<details class="fingerprint-info">
     <summary>检测原理</summary>
     <div class="info-body">
-        <p>向每个模型发送 <strong>10 道分层数学/推理题</strong>，记录有效题数、答案和厂商自述，供相同站点与模型跨轮复测。</p>
+        <p>向每个入选模型最多发送 <strong>10 道分层数学/推理题</strong>，记录有效题数、答案和厂商自述，供相同站点与模型跨轮复测。</p>
 
         <div class="info-grid">
             <div class="info-card">
@@ -45,10 +62,11 @@
             </div>
         </div>
 
-        <p class="info-note">另外会发送一条「你是什么模型」的自我认知探针，检查模型是否声称了与模型名不一致的身份。</p>
+        <p class="info-note">完成 10 道题后发送一条「你是什么模型」的自我认知探针，检查模型是否声称了与模型名不一致的身份。</p>
     </div>
 </details>
 
+<h2>最近一次样本</h2>
 {{if .Fingerprints}}
 <div class="table-wrap" style="margin-top:16px">
     <table>
@@ -60,7 +78,7 @@
                 <th>L2</th>
                 <th>L3</th>
                 <th>L4</th>
-                <th>总分</th>
+                <th>得分 / 有效题</th>
                 <th>期望</th>
                 <th>判定</th>
                 <th>自我认知</th>
@@ -69,13 +87,13 @@
         <tbody>
             {{range .Fingerprints}}
             <tr>
-                <td>{{.ProviderName}}</td>
+                <td>{{.ProviderName}}<div class="text-dim" title="{{.CheckedAt.Local.Format "2006-01-02 15:04:05 -07:00"}}">{{relTime .CheckedAt}}</div></td>
                 <td>{{.Model}}</td>
                 <td>{{.L1}}</td>
                 <td>{{.L2}}</td>
                 <td>{{.L3}}</td>
                 <td>{{.L4}}</td>
-                <td><strong>{{.TotalScore}}</strong></td>
+                <td><strong>{{.TotalScore}} / {{.Valid}}</strong></td>
                 <td>{{.ExpectedTier}} (≥{{.ExpectedMin}})</td>
                 <td><span class="verdict-badge {{.VerdictClass}}">{{assessment .Verdict}}</span></td>
                 <td title="{{.SelfIDDetail}}">{{.SelfIDVerdict}}{{if .Answers}}<details><summary>逐题答案</summary>{{range .Answers}}<p>{{.}}</p>{{end}}</details>{{end}}</td>
@@ -85,6 +103,6 @@
     </table>
 </div>
 {{else}}
-<p style="color:var(--text-dim);text-align:center;padding:48px 0">尚无指纹检测结果。点击上方按钮运行检测。</p>
+<p style="color:var(--text-dim);text-align:center;padding:48px 0">尚无能力回归记录。</p>
 {{end}}
 {{end}}

@@ -14,14 +14,17 @@ type ChatResponse struct {
 
 // TestResult captures the outcome of testing one model with the basic probe.
 type TestResult struct {
-	Model        string `json:"model"`
-	Vendor       string `json:"vendor"`
-	Status       string `json:"status"` // "ok" | "error"
-	Correct      bool   `json:"correct"`
-	Answer       string `json:"answer,omitempty"`
-	LatencyMs    int64  `json:"latency_ms"`
-	Error        string `json:"error,omitempty"`
-	HasReasoning bool   `json:"has_reasoning,omitempty"`
+	ProbeFormat     string `json:"probe_format,omitempty"`
+	Model           string `json:"model"`
+	Vendor          string `json:"vendor"`
+	Status          string `json:"status"` // "ok" | "error"
+	Correct         bool   `json:"correct"`
+	Answer          string `json:"answer,omitempty"`
+	LatencyMs       int64  `json:"latency_ms"`
+	Error           string `json:"error,omitempty"`
+	HasReasoning    bool   `json:"has_reasoning,omitempty"`
+	QuestionID      string `json:"question_id,omitempty"`
+	QuestionVersion int    `json:"question_version,omitempty"`
 }
 
 // FingerprintAnswer records a single fingerprint question result.

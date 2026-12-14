@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"relay-monitor/internal/provider"
 	"testing"
@@ -65,6 +66,65 @@ func TestRetiredEventTableCompatibility(t *testing.T) {
 	}
 }
 
+func TestStoreCreatesPrivateDatabaseFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "monitor.db")
+	st, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.BindProvider("private", provider.Provider{Name: "private", BaseURL: "https://private.example/v1", APIKey: "test"}); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, want := range map[string]os.FileMode{
+		dir:           0700,
+		path:          0600,
+		path + "-wal": 0600,
+		path + "-shm": 0600,
+	} {
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("permissions %s = %04o, want %04o", name, got, want)
+		}
+	}
+}
+
+func TestRoutingFingerprintsExpireBeforeDisplayHistory(t *testing.T) {
+	st, err := New(filepath.Join(t.TempDir(), "fingerprints.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "relay", BaseURL: "https://relay.example/v1", APIKey: "test"}
+	id, err := st.BindProvider(p.Name, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertFingerprintResult(id, "model", "Other", 9, 1, 2, 3, 3, "S", 9, "GENUINE", "MATCH", "", "[]"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := st.RoutingFingerprints(); err != nil || len(rows) != 1 {
+		t.Fatalf("fresh routing fingerprints=%d err=%v", len(rows), err)
+	}
+	if _, err := st.db.Exec("UPDATE fingerprint_results SET checked_at=datetime('now','-3 days') WHERE provider_id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := st.FingerprintReport(); err != nil || len(rows) != 1 {
+		t.Fatalf("historical report=%d err=%v", len(rows), err)
+	}
+	if rows, err := st.RoutingFingerprints(); err != nil || len(rows) != 0 {
+		t.Fatalf("stale routing fingerprints=%d err=%v", len(rows), err)
+	}
+}
+
 func TestApplyProviderCheckReplacesCurrentSnapshotButKeepsHistory(t *testing.T) {
 	st, err := New(filepath.Join(t.TempDir(), "relay-monitor.db"))
 	if err != nil {
@@ -78,7 +138,7 @@ func TestApplyProviderCheckReplacesCurrentSnapshotButKeepsHistory(t *testing.T) 
 	}
 
 	first := []CheckResultInput{
-		{Model: "keep-model", Vendor: "GPT", Status: "ok", Correct: true, Answer: "42", LatencyMs: 100},
+		{Model: "keep-model", Vendor: "GPT", Status: "ok", Correct: true, Answer: "42", LatencyMs: 100, QuestionID: "arithmetic_v1_02,arithmetic_v1_03", QuestionVersion: 1},
 		{Model: "drop-model", Vendor: "GPT", Status: "ok", Correct: true, Answer: "42", LatencyMs: 120},
 	}
 	if err := st.ApplyProviderCheck("run-1", providerID, first, true, true, "ok", 100, ""); err != nil {
@@ -98,6 +158,19 @@ func TestApplyProviderCheckReplacesCurrentSnapshotButKeepsHistory(t *testing.T) 
 	}
 	if len(current) != 1 || current[0].Model != "keep-model" || current[0].RunID != "run-2" {
 		t.Fatalf("current snapshot = %+v, want only keep-model from run-2", current)
+	}
+	if current[0].QuestionID != "" || current[0].QuestionVersion != 0 {
+		t.Fatalf("failed model check retained stale question evidence: %+v", current[0])
+	}
+	history, err := st.ProviderRunResults("run-1", providerID)
+	var questionRow CheckResultRow
+	for _, row := range history {
+		if row.Model == "keep-model" {
+			questionRow = row
+		}
+	}
+	if err != nil || len(history) != 2 || questionRow.QuestionVersion != 1 || questionRow.QuestionID != "arithmetic_v1_02,arithmetic_v1_03" {
+		t.Fatalf("question evidence did not round-trip: rows=%+v err=%v", history, err)
 	}
 
 	var historyCount int
@@ -537,5 +610,69 @@ func TestChangedAccountInvalidatesEvidenceAndKeepsHistory(t *testing.T) {
 	owner, ok, err := st.ResponseOwner("resp_old")
 	if err != nil || !ok || owner.EvidenceKey != orig || owner.EvidenceKey == p.EvidenceKey() {
 		t.Fatal("old conversation reassigned to new account")
+	}
+}
+
+func TestFingerprintPlanUsesRecentAttemptNotOldFullSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checks.db")
+	st, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "test", BaseURL: "https://test.example/v1", APIKey: "k"}
+	id, err := st.BindProvider(p.Name, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := []CheckResultInput{}
+	for _, m := range []string{"a", "b", "c", "d", "e"} {
+		results = append(results, CheckResultInput{Model: m, Status: "ok", Correct: true, ProbeFormat: "responses-stream"})
+	}
+	save := func(run, mode, status, siteStatus string, age time.Duration, rows []CheckResultInput) {
+		t.Helper()
+		if err := st.InsertCheckRun(run, mode, "manual"); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ApplyProviderCheckEx(run, id, rows, time.Now().Add(-age), mode == "full", true, false, mode == "full", siteStatus, 100, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.EndCheckRun(run, status, 1, len(rows), len(rows), len(rows), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(p provider.Provider, want int) {
+		t.Helper()
+		plan, err := ReadFingerprintPlan(path, []provider.Provider{p})
+		if err != nil || plan.Models != want || len(plan.Stations) != 1 || (plan.Stations[0].Skip == "") != (want != 0) {
+			t.Fatalf("plan=%+v, count=%d err=%v", plan, want, err)
+		}
+		for _, target := range plan.Stations[0].Targets {
+			if target.Format != "responses-stream" {
+				t.Errorf("lost protocol for %s", target.Model)
+			}
+		}
+	}
+	save("old", "full", "completed", "ok", 49*time.Hour, results)
+	expect(p, 0)
+	save("recent", "full", "completed", "ok", time.Hour, results)
+	expect(p, 3)
+	other := p
+	other.APIKey = "changed"
+	expect(other, 0)
+	other = p
+	other.Disabled = true
+	expect(other, 0)
+	save("cancelled", "quick", "cancelled", "ok", 30*time.Minute, results)
+	expect(p, 0)
+	save("incomplete", "quick", "partial", "incomplete", 20*time.Minute, results)
+	expect(p, 0)
+	save("partial", "quick", "partial", "ok", 10*time.Minute, results[:1])
+	expect(p, 1)
+	save("empty", "quick", "completed", "down", 0, nil)
+	expect(p, 0)
+	current, err := st.GetLatestResults()
+	if err != nil || len(current) != len(results) {
+		t.Fatalf("full snapshot changed: %v, %d models", err, len(current))
 	}
 }

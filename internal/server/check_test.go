@@ -26,6 +26,7 @@ func slowRelay(t *testing.T, models []string, hangupAfter int, hangup func()) *h
 	t.Helper()
 	var chats atomic.Int32
 	var once sync.Once
+	seenModels := make(map[string]bool)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/models") {
@@ -36,10 +37,29 @@ func slowRelay(t *testing.T, models []string, hangupAfter int, hangup func()) *h
 			json.NewEncoder(w).Encode(map[string]any{"data": data})
 			return
 		}
-		if int(chats.Add(1)) >= hangupAfter && hangup != nil {
-			once.Do(hangup)
+		var body struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
 		}
-		fmt.Fprint(w, `{"choices":[{"message":{"content":"42"}}]}`)
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !seenModels[body.Model] {
+			seenModels[body.Model] = true
+			if int(chats.Add(1)) >= hangupAfter && hangup != nil {
+				once.Do(hangup)
+			}
+		}
+		answer := "42"
+		if len(body.Messages) > 0 {
+			for _, q := range checker.TestPromptPool {
+				if body.Messages[len(body.Messages)-1].Content == q.Prompt {
+					answer = fmt.Sprint(q.Expected)
+					break
+				}
+			}
+		}
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, answer)
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -239,5 +259,73 @@ func TestProviderCardDistinguishesExpiredFromNeverChecked(t *testing.T) {
 	}
 	if fresh.CheckedWarn() {
 		t.Fatal("fresh snapshot should not be flagged")
+	}
+}
+
+func TestSingleQuickRunRetainsEarlierCatalogFailure(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			http.Error(w, "unauthorized", 401)
+		case 2:
+			fmt.Fprint(w, `{"data":[{"id":"wanted"},{"id":"unused"}]}`)
+		case 3:
+			http.Error(w, "denied", 403)
+		default:
+			t.Error("unexpected retry")
+		}
+	}))
+	defer up.Close()
+	cfg := config.DefaultConfig()
+	cfg.WatchModels = []string{"wanted"}
+	p := provider.Provider{Name: "relay", BaseURL: up.URL, APIKey: "mock-key"}
+	st, err := store.New(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s, err := New(cfg, st, &checker.Engine{Client: up.Client()}, []provider.Provider{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.StopJobs()
+	request := func(method, path string, code int) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, nil)
+		r.Host = "localhost"
+		r.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		s.handler().ServeHTTP(rec, r)
+		if rec.Code != code {
+			t.Fatalf("unexpected %s code %d", path, rec.Code)
+		}
+		return rec
+	}
+	path := "/api/v1/check/trigger/relay?mode="
+	request("POST", path+"typo", 400)
+	first := request("POST", path+"full", 202).Header().Get("Location")
+	waitForCheckIdle(t, s)
+	second := request("POST", path+"quick", 202).Header().Get("Location")
+	waitForCheckIdle(t, s)
+	if calls.Load() != 3 {
+		t.Fatalf("requests %d", calls.Load())
+	}
+	for link, parts := range map[string][]string{
+		first:  {"部分完成", "模型目录读取失败", "401", "本轮没有模型实测记录", second, "</html>"},
+		second: {"快速巡检", "403", "wanted", "<td>Chat</td>", first, "</html>"},
+	} {
+		page := request("GET", link, 200).Body.String()
+		for _, part := range parts {
+			if !strings.Contains(page, part) {
+				t.Errorf("%s missing %q", link, part)
+			}
+		}
+	}
+	run, rows, err := st.CheckRun("latest")
+	if err != nil || run.Mode != "quick" || len(rows) != 1 || rows[0].ProbeFormat != "chat" || rows[0].Status != "error" {
+		t.Fatalf("unexpected quick results %+v, %+v, %v", run, rows, err)
+	}
+	if n := currentResultCount(t, st, p.Name); n != 0 {
+		t.Fatalf("quick check wrote %d full results", n)
 	}
 }

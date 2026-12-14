@@ -154,6 +154,8 @@ func TestRoundTripJobUsesRealProxyShapeAndKeepsSingleTurnEvidence(t *testing.T) 
 	admin := func(method, path, form string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(form))
 		r.SetBasicAuth("admin", cfg.AdminPassword)
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Host = "localhost"
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)

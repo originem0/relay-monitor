@@ -24,6 +24,7 @@ func newTestProxyCfg() *config.ProxyConfig {
 		StreamFirstByteTimeout: config.Duration{Duration: 2 * time.Second},
 		StreamIdleTimeout:      config.Duration{Duration: 2 * time.Second},
 		MaxRetries:             2,
+		RetryUncertain:         true,
 	}
 }
 

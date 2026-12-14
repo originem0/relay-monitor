@@ -6,6 +6,12 @@ import (
 	"strings"
 )
 
+// FingerprintTarget carries the protocol that produced a passing basic check.
+type FingerprintTarget struct {
+	Model  string
+	Format string
+}
+
 // VendorModel is a ranked model pick for a vendor.
 type VendorModel struct {
 	Vendor string

@@ -29,6 +29,35 @@ func TestNewParsesClientModeTemplates(t *testing.T) {
 	}
 }
 
+func TestAdminPasswordRejectsRemotePlainHTTP(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.AdminPassword = "secret"
+	called := false
+	h := adminHandler(cfg, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "http://dashboard.example/", nil)
+	req.RemoteAddr = "203.0.113.10:4000"
+	req.SetBasicAuth("admin", cfg.AdminPassword)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || called {
+		t.Fatalf("remote plain HTTP status=%d handlerCalled=%v, want forbidden before handler", rec.Code, called)
+	}
+
+	cfg.ExternalURL = "https://dashboard.example"
+	h = adminHandler(cfg, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	req = httptest.NewRequest(http.MethodGet, "http://dashboard.example/", nil)
+	req.RemoteAddr = "127.0.0.1:4000"
+	req.SetBasicAuth("admin", cfg.AdminPassword)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("loopback HTTPS reverse proxy status=%d, want 204", rec.Code)
+	}
+}
+
 func TestProviderPagesShowRecentQuickCheck(t *testing.T) {
 	st, err := store.New(filepath.Join(t.TempDir(), "monitor.db"))
 	if err != nil {
@@ -64,12 +93,25 @@ func TestProviderPagesShowRecentQuickCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler := srv.handler()
+	checkQuickRow := func(body, label string) {
+		t.Helper()
+		const model = `data-name="quick-model"`
+		_, rest, _ := strings.Cut(body, model)
+		row, _, _ := strings.Cut(rest, "</tr>")
+		if strings.Count(body, model) != 1 || !strings.Contains(row, ">quick-model</td>") ||
+			!strings.Contains(row, "回答正确") || !strings.Contains(row, ">"+label+"</span>") ||
+			strings.Contains(body, "failure before quick check") {
+			t.Errorf("want one successful quick-model row marked %q in place of its old failure, got %s", label, row)
+		}
+	}
 	for path, want := range map[string][]string{
 		"/":               {"最近巡检", "快检", "1/1 正确", "全量结果"},
-		"/provider/relay": {"最近巡检", "快检", "1/1 正确", "quick-model", "上次全量", "full-model", "old failure"},
+		"/provider/relay": {"最近巡检", "快检", "1/1 正确", "quick-model", "full-model", "old failure"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.SetBasicAuth("admin", cfg.AdminPassword)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Host = "localhost"
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -80,9 +122,8 @@ func TestProviderPagesShowRecentQuickCheck(t *testing.T) {
 				t.Errorf("%s is missing %q", path, value)
 			}
 		}
-		if path == "/provider/relay" && (strings.Count(rec.Body.String(), "<td>quick-model</td>") != 1 ||
-			strings.Contains(rec.Body.String(), "failure before quick check")) {
-			t.Fatal("the model table should show the quick result in place of that model's old result")
+		if path == "/provider/relay" {
+			checkQuickRow(rec.Body.String(), "本轮快检")
 		}
 	}
 	if err := st.InsertCheckRun("catalog-only", "quick", "scheduled"); err != nil {
@@ -93,12 +134,14 @@ func TestProviderPagesShowRecentQuickCheck(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodGet, "/provider/relay", nil)
 	req.SetBasicAuth("admin", cfg.AdminPassword)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Host = "localhost"
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if !strings.Contains(rec.Body.String(), "已读取目录，本轮未测模型") ||
-		!strings.Contains(rec.Body.String(), "· 快检</td>") || strings.Contains(rec.Body.String(), "failure before quick check") {
-		t.Fatal("a catalog-only run should retain the most recent tested model result")
+	if !strings.Contains(rec.Body.String(), "已读取目录，本轮未测模型") {
+		t.Fatal("missing catalog-only check summary")
 	}
+	checkQuickRow(rec.Body.String(), "快检")
 	models, err := st.GetProviderResults(id)
 	if err != nil || len(models) != 2 || models[1].Model != "quick-model" || models[1].ErrorMsg != "failure before quick check" {
 		t.Fatalf("quick check changed the routing snapshot: %v, %v", models, err)
@@ -146,6 +189,8 @@ func TestProviderShowsSavedDiagnosticsAndRecordsLocalClientResult(t *testing.T) 
 	request := func(method, path string, values url.Values) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(values.Encode()))
 		req.SetBasicAuth("admin", cfg.AdminPassword)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Host = "localhost"
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -205,6 +250,8 @@ func TestProviderLoadsNonChatModelsOnDemand(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		if authenticated {
 			req.SetBasicAuth("admin", cfg.AdminPassword)
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Host = "localhost"
 		}
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -262,6 +309,8 @@ func TestDashboardWithoutChangeFeed(t *testing.T) {
 	request := func(method, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, nil)
 		req.SetBasicAuth("admin", cfg.AdminPassword)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Host = "localhost"
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec
@@ -329,8 +378,14 @@ func TestHandleProviderUsesStoredSnapshotWithoutCallingUpstream(t *testing.T) {
 	if got := atomic.LoadInt32(&upstreamHits); got != 0 {
 		t.Fatalf("provider page made %d upstream requests", got)
 	}
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "stored-model") {
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "stored-model") {
 		t.Fatalf("unexpected response %d: %s", rec.Code, rec.Body.String())
+	}
+	before, results, found := strings.Cut(body, `id="provider-model-results"`)
+	if !found || !strings.Contains(before, `id="provider-editor"`) || !strings.Contains(before, "显示非对话模型") ||
+		!strings.Contains(results, "stored-model") || strings.Contains(results, "<section") {
+		t.Fatal("model detection results should be the last section, after all provider settings")
 	}
 }
 
@@ -360,7 +415,9 @@ func TestModelsPageLoadsDetailsAndCredentialsOnDemand(t *testing.T) {
 
 	pageRec := httptest.NewRecorder()
 	srv.handleModels(pageRec, httptest.NewRequest(http.MethodGet, "/models", nil))
-	if pageRec.Code != http.StatusOK || !strings.Contains(pageRec.Body.String(), "gpt-test") {
+	if pageRec.Code != http.StatusOK || !strings.Contains(pageRec.Body.String(), "gpt-test") ||
+		!strings.Contains(pageRec.Body.String(), "模型与站点") || !strings.Contains(pageRec.Body.String(), `id="model-search"`) ||
+		!strings.Contains(pageRec.Body.String(), `id="models-empty"`) {
 		t.Fatalf("unexpected models page %d: %s", pageRec.Code, pageRec.Body.String())
 	}
 	if strings.Contains(pageRec.Body.String(), secret) || strings.Contains(pageRec.Body.String(), "data-apikey") {
@@ -640,6 +697,8 @@ func TestDisabledProviderOmitsCheckAction(t *testing.T) {
 	request := func(method, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, nil)
 		req.SetBasicAuth("admin", cfg.AdminPassword)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Host = "localhost"
 		rec := httptest.NewRecorder()
 		srv.handler().ServeHTTP(rec, req)
 		return rec

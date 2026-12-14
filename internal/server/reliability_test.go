@@ -54,6 +54,8 @@ func TestAdminBoundaryAndCredentialRedaction(t *testing.T) {
 			t.Fatalf("%s without admin: %d", path, rec.Code)
 		}
 		req.SetBasicAuth("admin", cfg.AdminPassword)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Host = "localhost"
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != 200 {
@@ -82,6 +84,8 @@ func TestAdminBoundaryAndCredentialRedaction(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, credentialPath+tc.field, nil)
 		if tc.auth == "admin" {
 			req.SetBasicAuth("admin", cfg.AdminPassword)
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Host = "localhost"
 		} else if tc.auth == "bearer" {
 			req.Header.Set("Authorization", "Bearer "+cfg.Proxy.APIKey)
 		}
@@ -96,6 +100,54 @@ func TestAdminBoundaryAndCredentialRedaction(t *testing.T) {
 		if tc.status == http.StatusOK && (rec.Body.String() != tc.value || rec.Header().Get("Cache-Control") != "no-store") {
 			t.Fatal("credential response must contain just the selected value and disable caching")
 		}
+	}
+}
+
+func TestRecoverPendingProviderCommitReplaysRenameIdempotently(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "providers.json")
+	dbPath := filepath.Join(dir, "monitor.db")
+	st, err := store.New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	old := provider.Provider{Name: "old", BaseURL: "https://relay.example/v1", APIKey: "key"}
+	id, err := st.BindProvider(old.Name, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveProviders(path, []provider.Provider{old}); err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.Name = "renamed"
+	commit := pendingProviderCommit{
+		Providers: []provider.Provider{next},
+		Mutation:  providerMutation{Kind: "bind", OldName: old.Name, Provider: next},
+	}
+	data, err := json.Marshal(commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.AtomicWrite(pendingProviderPath(path), append(data, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := RecoverProviderCommit(st, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loaded, err := config.LoadProviders(path)
+	if err != nil || len(loaded) != 1 || loaded[0].Name != next.Name {
+		t.Fatalf("recovered file=%+v err=%v", loaded, err)
+	}
+	row, err := st.GetProviderByName(next.Name)
+	if err != nil || row.ID != id {
+		t.Fatalf("recovered provider=%+v err=%v, want id %d", row, err, id)
+	}
+	if _, err := os.Stat(pendingProviderPath(path)); !os.IsNotExist(err) {
+		t.Fatalf("pending journal remains, err=%v", err)
 	}
 }
 
@@ -269,10 +321,10 @@ func TestObservedResponsesShapeDrivesBothStations(t *testing.T) {
 				return
 			}
 			var body struct {
-				Stream   bool
-				Tools    []any
-				Input    json.RawMessage
-				Messages []struct{ Content string }
+				Stream     bool
+				ToolChoice json.RawMessage `json:"tool_choice"`
+				Input      json.RawMessage
+				Messages   []struct{ Content string }
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
@@ -295,9 +347,29 @@ func TestObservedResponsesShapeDrivesBothStations(t *testing.T) {
 			}
 			if body.Stream {
 				w.Header().Set("Content-Type", "text/event-stream")
-				if len(body.Tools) > 0 && jointWorks {
-					io.WriteString(w, `data: {"type":"response.output_item.done","item":{"type":"function_call","name":"relay_echo","call_id":"c1","arguments":"{\"value\":\"ok\"}"}}`+"\n\n")
-				} else {
+				var items []struct {
+					Type   string
+					CallID string `json:"call_id"`
+					Output string
+				}
+				if len(body.Input) > 0 && body.Input[0] == '[' {
+					if err := json.Unmarshal(body.Input, &items); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				switch {
+				case jointWorks && len(items) > 0 && items[len(items)-1].Type == "function_call_output":
+					last := items[len(items)-1]
+					var result map[string]string
+					if last.CallID != "c1" || len(body.ToolChoice) != 0 || json.Unmarshal([]byte(last.Output), &result) != nil || result["pickup_code"] == "" {
+						t.Error("invalid second turn")
+						return
+					}
+					fmt.Fprintf(w, `data: {"type":"response.output_text.delta","delta":%q}`+"\n\n", result["pickup_code"])
+				case jointWorks && string(body.ToolChoice) == `"required"`:
+					io.WriteString(w, `data: {"type":"response.output_item.done","item":{"type":"function_call","name":"lookup_pickup_code","call_id":"c1","arguments":"{\"order_id\":\"DEMO-214\"}"}}`+"\n\n")
+				default:
 					io.WriteString(w, `data: {"type":"response.output_text.delta","delta":"hi"}`+"\n\n")
 				}
 				io.WriteString(w, `data: {"type":"response.completed"}`+"\n\n")
@@ -344,5 +416,245 @@ func TestObservedResponsesShapeDrivesBothStations(t *testing.T) {
 	run, rows, err := st.CheckRun("latest")
 	if err != nil || run.Status != "completed" || len(rows) != 2 {
 		t.Fatalf("run %s with %d rows: %v", run.Status, len(rows), err)
+	}
+}
+
+func TestFingerprintUsesOnlyModelsFromLatestSuccessfulCheck(t *testing.T) {
+	var catalogRequests, fingerprintRequests, deadSiteRequests atomic.Int32
+	working := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			catalogRequests.Add(1)
+			http.Error(w, "catalog must not be fetched", http.StatusInternalServerError)
+			return
+		}
+		fingerprintRequests.Add(1)
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("did not reuse verified chat endpoint: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"0"}}]}`)
+	}))
+	defer working.Close()
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deadSiteRequests.Add(1)
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer dead.Close()
+
+	st, err := store.New(filepath.Join(t.TempDir(), "fingerprint.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	providers := []provider.Provider{
+		{Name: "working", BaseURL: working.URL + "/v1", APIKey: "k"},
+		{Name: "dead", BaseURL: dead.URL + "/v1", APIKey: "k"},
+	}
+	ids := make(map[string]int64)
+	for _, p := range providers {
+		ids[p.Name], err = st.BindProvider(p.Name, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.InsertCheckRun("previous-check", "full", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	workingRows := []store.CheckResultInput{
+		{Model: "gpt-5.4", Vendor: "GPT", Status: "ok", Correct: true, ProbeFormat: "chat"},
+		{Model: "gpt-5.5", Vendor: "GPT", Status: "ok", Correct: false},
+		{Model: "claude-sonnet-4.6", Vendor: "Claude", Status: "error", ErrorMsg: "model unavailable"},
+	}
+	if err := st.ApplyProviderCheck("previous-check", ids["working"], workingRows, true, true, "ok", 50, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ApplyProviderCheck("previous-check", ids["dead"], nil, false, true, "error", 0, "catalog unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EndCheckRun("previous-check", "completed", 2, 2, 1, 1, "baseline"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertCheckRun("fingerprint-run", "fingerprint", "manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	s, err := New(cfg, st, &checker.Engine{Client: working.Client()}, providers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.StopJobs()
+	s.runFingerprint(context.Background(), providers, "fingerprint-run")
+
+	if got := catalogRequests.Load(); got != 0 {
+		t.Fatalf("fingerprint fetched %d model catalogs", got)
+	}
+	if got := fingerprintRequests.Load(); got != 1 {
+		t.Fatalf("fingerprint requests = %d, want 1 known-working model", got)
+	}
+	if got := deadSiteRequests.Load(); got != 0 {
+		t.Fatalf("fingerprint contacted a provider with no working model %d times", got)
+	}
+	rows, err := st.GetLatestFingerprints()
+	if err != nil || len(rows) != 1 || rows[0].ProviderName != "working" || rows[0].Model != "gpt-5.4" {
+		t.Fatalf("unexpected fingerprint results %+v, %v", rows, err)
+	}
+	run, _, err := st.CheckRun("fingerprint-run")
+	if err != nil || run.Status != "completed" || run.Models != 1 {
+		t.Fatalf("fingerprint run %+v, %v", run, err)
+	}
+}
+
+func TestEditClientCanDeferCheckAndOnboardingDoesNotPreflight(t *testing.T) {
+	var calls atomic.Int32
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "denied", http.StatusForbidden)
+	}))
+	defer site.Close()
+	dir := t.TempDir()
+	st, err := store.New(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.DefaultConfig()
+	cfg.ProvidersFile = filepath.Join(dir, "providers.json")
+	s, err := New(cfg, st, &checker.Engine{Client: site.Client()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.StopJobs()
+	post := func(path string, values url.Values) {
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(values.Encode()))
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Host = "localhost"
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		s.handler().ServeHTTP(rec, r)
+		if rec.Code != 200 {
+			t.Fatalf("POST %s failed: %d", path, rec.Code)
+		}
+		s.jobs.Wait()
+	}
+	post("/api/v1/providers", url.Values{"name": {"site"}, "base_url": {site.URL}, "client_mode": {"auto"}, "api_key": {"test"}})
+	if calls.Load() != 2 {
+		t.Fatalf("auto-mode discovery should try both client profiles once, got %d requests", calls.Load())
+	}
+	post("/api/v1/providers/site/edit", url.Values{"client_mode": {"codex"}, "defer_check": {"1"}})
+	ps, err := config.LoadProviders(cfg.ProvidersFile)
+	if err != nil || len(ps) != 1 || ps[0].ClientMode != "codex" || s.ProvidersSnapshot()[0] != ps[0] || calls.Load() != 2 {
+		t.Fatalf("deferred edit failed, calls=%d err=%v", calls.Load(), err)
+	}
+}
+
+func TestDashboardObservationAndFingerprintPreview(t *testing.T) {
+	st, err := store.New(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var ps []provider.Provider
+	if err := st.InsertCheckRun("quick", "quick", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"catalog", "timeout", "wrong", "passed", "disabled"} {
+		p := provider.Provider{Name: name, BaseURL: "https://" + name + ".example/v1", APIKey: "k", Disabled: name == "disabled", Pinned: name == "disabled" || name == "timeout"}
+		ps = append(ps, p)
+		id, err := st.BindProvider(name, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var results []store.CheckResultInput
+		status, msg := "down", ""
+		switch name {
+		case "timeout":
+			status, msg = "error", "Get request: context deadline exceeded"
+		case "wrong", "passed", "disabled":
+			results = []store.CheckResultInput{{Model: "m", Status: "ok", ProbeFormat: "responses-stream", Correct: name != "wrong"}}
+			if name != "wrong" {
+				status = "ok"
+			}
+		}
+		if err = st.ApplyProviderCheck("quick", id, results, false, false, status, 0, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = st.FinishCheckRun("quick", 5, 3, 3, 2, ""); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(config.DefaultConfig(), st, nil, ps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.StopJobs()
+	for path, parts := range map[string][]string{
+		"/":            {`data-group="catalog"`, `data-group="error"`, "目录超时", `data-group="failed"`, `data-group="passed"`, `data-group="disabled"`, "仅查目录", "</html>"},
+		"/fingerprint": {"入选 1 / 5 站", "最多 11 次请求", "Responses · 流式", "上次巡检异常", "上次未测对话模型", "上次无通过模型", "已禁用", "</html>"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Host = "localhost"
+		r.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		s.handler().ServeHTTP(rec, r)
+		for _, part := range parts {
+			if rec.Code != 200 || !strings.Contains(rec.Body.String(), part) {
+				t.Errorf("%s missing %q (status %d)", path, part, rec.Code)
+			}
+		}
+		if path == "/" {
+			cards := strings.Split(rec.Body.String(), `data-name="`)
+			if len(cards) < 3 || !strings.HasPrefix(cards[1], `timeout"`) || !strings.HasPrefix(cards[2], `disabled"`) {
+				t.Error("expected both pinned stations first, enabled before disabled")
+			}
+		}
+	}
+}
+
+func TestDisabledProviderPinInHeader(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(filepath.Join(dir, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := provider.Provider{Name: "Embedding&Reranker", BaseURL: "https://example.test/v1", APIKey: "test", Disabled: true}
+	id, err := st.BindProvider(p.Name, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ApplyProviderCheck("catalog", id, nil, true, true, noChatModelsStatus, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.ProvidersFile = filepath.Join(dir, "providers.json")
+	s, err := New(cfg, st, nil, []provider.Provider{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.StopJobs()
+	h := s.handler()
+	request := func(method, path string) string {
+		t.Helper()
+		req := httptest.NewRequest(method, path, nil)
+		req.Host, req.RemoteAddr = "localhost", "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d", method, path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	for _, pinned := range []bool{false, true} {
+		body := request(http.MethodGet, "/provider/"+p.Name)
+		header, _, found := strings.Cut(body, `class="provider-hero"`)
+		if !found || strings.Count(body, `/pin"`) != 1 || !strings.Contains(header, `/pin"`) ||
+			!strings.Contains(header, "置顶") || strings.Contains(header, "取消置顶") != pinned {
+			t.Fatalf("expected a single pin button in the header, pinned=%t", pinned)
+		}
+		request(http.MethodPost, "/api/v1/providers/"+p.Name+"/pin")
+		if got := s.ProvidersSnapshot()[0]; got.Pinned == pinned || !got.Disabled {
+			t.Fatalf("unexpected state after toggle: pinned=%t disabled=%t", got.Pinned, got.Disabled)
+		}
 	}
 }

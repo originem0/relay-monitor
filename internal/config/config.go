@@ -37,6 +37,9 @@ type ProxyConfig struct {
 	StreamFirstByteTimeout Duration `toml:"stream_first_byte_timeout"`
 	StreamIdleTimeout      Duration `toml:"stream_idle_timeout"`
 	MaxRetries             int      `toml:"max_retries"`
+	RetryUncertain         bool     `toml:"retry_uncertain"`
+	MaxConcurrentRequests  int      `toml:"max_concurrent_requests"`
+	MaxRequestsPerMinute   int      `toml:"max_requests_per_minute"`
 	MaxRequestBodyBytes    int64    `toml:"max_request_body_bytes"`
 	MaxResponsesBodyBytes  int64    `toml:"max_responses_body_bytes"`
 }
@@ -84,6 +87,8 @@ func DefaultConfig() *AppConfig {
 			StreamFirstByteTimeout: Duration{30 * time.Second},
 			StreamIdleTimeout:      Duration{60 * time.Second},
 			MaxRetries:             2,
+			MaxConcurrentRequests:  16,
+			MaxRequestsPerMinute:   120,
 			MaxRequestBodyBytes:    8 * 1024 * 1024,
 			MaxResponsesBodyBytes:  2 * 1024 * 1024,
 		},
@@ -238,14 +243,21 @@ func SaveProviders(path string, providers []provider.Provider) error {
 	if err != nil {
 		return fmt.Errorf("marshal providers: %w", err)
 	}
-	// Rename publishes either the previous complete list or the new one. The
-	// temporary file contains credentials from its very first write.
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".providers-*")
+	return AtomicWrite(path, append(data, '\n'), 0600)
+}
+
+// AtomicWrite writes a private file, fsyncs it, atomically renames it into place,
+// and syncs the containing directory so the rename survives a power loss.
+func AtomicWrite(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".state-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(append(data, '\n')); err == nil {
+	if err = tmp.Chmod(mode); err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil {
 		err = tmp.Sync()
 	}
 	closeErr := tmp.Close()
@@ -255,5 +267,10 @@ func SaveProviders(path string, providers []provider.Provider) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
 }
+
+func SyncDirectory(path string) error { return syncDirectory(path) }

@@ -1,23 +1,41 @@
 {{template "layout.html" .}}
 {{define "content"}}
-<p style="margin:0 0 14px;color:var(--text-dim);font-size:0.9rem">指纹检测不是全量扫表。当前策略是每个站点按厂商选前 3 个候选模型做精确指纹，所以这里的“未抽样”表示站点可用，但这次没被纳入指纹目标。</p>
+<section class="model-page-head">
+    <div class="model-page-title">
+        <h1>模型与站点</h1>
+        <p>点击模型名查看各站点的检测记录。最佳站点按近 48 小时内回答正确的最低延迟选取。</p>
+    </div>
+    <details class="fingerprint-note">
+        <summary>关于指纹抽测</summary>
+        <p>各站点按厂商抽测部分模型。“未抽样”表示该模型暂无指纹记录。至少一个站点通过时，模型标记为“达到基线”。</p>
+    </details>
+</section>
+
+<section class="model-summary-grid" aria-label="模型目录概况">
+    <div class="model-summary-card"><span>模型总数</span><strong>{{len .ModelGroups}}</strong></div>
+    <div class="model-summary-card"><span>厂商分类</span><strong>{{len .Vendors}}</strong></div>
+    <div class="model-summary-card"><span>可用模型与站点组合</span><strong>{{.ModelSummary.AvailableRoutes}}</strong></div>
+    <div class="model-summary-card"><span>达到基线 / 已抽样</span><strong>{{.ModelSummary.MeetsBaseline}}<small> / {{.ModelSummary.Fingerprinted}}</small></strong></div>
+</section>
+
 <div class="models-toolbar">
+    <label class="search-field model-search-field" for="model-search"><input id="model-search" type="search" aria-label="搜索模型名称" placeholder="搜索模型名称" autocomplete="off"></label>
     <div class="filter-group">
-        <label>厂商</label>
+        <label for="filter-vendor">厂商</label>
         <select id="filter-vendor" onchange="filterModels()">
             <option value="">全部</option>
             {{range .Vendors}}<option value="{{.}}">{{.}}</option>{{end}}
         </select>
     </div>
     <div class="filter-group">
-        <label>兼容性</label>
+        <label for="filter-compat">兼容性</label>
         <select id="filter-compat" onchange="filterModels()">
             <option value="">全部</option>
-            <option value="cc">Claude Code 兼容</option>
+            <option value="cc">Claude Code</option>
         </select>
     </div>
     <div class="filter-group">
-        <label>指纹</label>
+        <label for="filter-fp">指纹</label>
         <select id="filter-fp" onchange="filterModels()">
             <option value="">全部</option>
             <option value="genuine">达到能力基线</option>
@@ -26,7 +44,7 @@
         </select>
     </div>
     <div class="filter-group">
-        <label>排序</label>
+        <label for="sort-by">排序</label>
         <select id="sort-by" onchange="filterModels()">
             <option value="providers">可用站数</option>
             <option value="latency">最低延迟</option>
@@ -34,37 +52,38 @@
             <option value="name">名称</option>
         </select>
     </div>
+    <span id="model-result-count" class="result-count" aria-live="polite">显示 {{len .ModelGroups}} 个模型</span>
+    <button type="button" class="btn btn-sm model-reset" onclick="resetModelFilters()">清除筛选</button>
 </div>
 
 <div class="table-wrap">
     <table class="models-table" id="models-table">
         <thead>
             <tr>
-                <th style="width:30px"></th>
                 <th>模型</th>
                 <th>厂商</th>
                 <th>可用站</th>
                 <th>最佳站点</th>
                 <th>延迟</th>
-                <th>CC兼容</th>
+                <th>Claude Code</th>
+                <th>指纹</th>
             </tr>
         </thead>
         <tbody>
-            {{range .ModelGroups}}
+            {{range $i, $model := .ModelGroups}}
             <tr class="model-row" data-vendor="{{.Vendor}}" data-compat="{{if .CCCompat}}cc{{end}}" data-providers="{{.AvailableCount}}" data-latency="{{.BestLatencyMs}}" data-name="{{.Model}}" data-fpscore="{{.BestFPScore}}" data-has-fp="{{.HasFingerprint}}" data-meets="{{.MeetsBaseline}}">
-                <td>
-                    <span class="expand-toggle" onclick="toggleExpand(this)">&#9654;</span>
+                <td class="model-name">
+                    <button type="button" class="expand-toggle" onclick="toggleExpand(this)" aria-expanded="false" aria-controls="model-detail-{{$i}}">{{.Model}}</button>
                 </td>
-                <td class="model-name">{{.Model}}</td>
                 <td class="text-dim">{{.Vendor}}</td>
-                <td>{{.AvailableCount}}/{{.TotalCount}}</td>
-                <td>{{.BestProvider}}</td>
-                <td>{{if .BestLatencyMs}}{{printf "%.1f" (divf .BestLatencyMs 1000.0)}}s{{else}}-{{end}}</td>
-                <td>{{if .CCCompat}}<span class="text-ok">&#10003;</span>{{else}}<span class="text-dim">-</span>{{end}}</td>
+                <td class="model-availability"><span class="availability-badge{{if eq .AvailableCount 0}} availability-none{{end}}">{{.AvailableCount}}<small>/ {{.TotalCount}} 站</small></span></td>
+                <td class="model-best">{{if .BestProvider}}<a class="best-provider-link" href="/provider/{{pathSegment .BestProvider}}">{{.BestProvider}}</a>{{else}}<span class="text-dim">暂无</span>{{end}}</td>
+                <td class="latency-value">{{if .BestLatencyMs}}{{printf "%.1f" (divf .BestLatencyMs 1000.0)}}s{{else}}—{{end}}</td>
+                <td class="model-compat">{{if .CCCompat}}<span class="result-pill result-good">兼容</span>{{else}}<span class="text-dim">—</span>{{end}}</td>
+                <td class="model-fingerprint">{{if .MeetsBaseline}}<span class="result-pill result-good">达到基线</span>{{else if .HasFingerprint}}<span class="result-pill result-warn">已检测</span>{{else}}<span class="text-dim">未抽样</span>{{end}}</td>
             </tr>
-            <tr class="model-detail" style="display:none">
-                <td></td>
-                <td colspan="6">
+            <tr id="model-detail-{{$i}}" class="model-detail" hidden>
+                <td colspan="7">
                     <div class="detail-box">
                         <div class="model-check-actions">
                             <form method="post" action="/api/v1/check/stream-tools" hx-post="/api/v1/check/stream-tools" hx-disabled-elt="find button">
@@ -83,11 +102,12 @@
                                 </form>
                             </details>
                         </div>
-                        <div class="model-provider-detail text-dim">点击后加载...</div>
+                        <div class="model-provider-detail" aria-live="polite">正在加载站点…</div>
                     </div>
                 </td>
             </tr>
             {{end}}
+            <tr id="models-empty" {{if .ModelGroups}}hidden{{end}}><td colspan="7" class="empty-state">{{if .ModelGroups}}没有符合条件的模型。{{else}}暂无模型检测记录。{{end}}</td></tr>
         </tbody>
     </table>
 </div>
@@ -97,7 +117,7 @@
     <div class="modal-content">
         <div class="modal-header">
             <h3 id="config-title">配置片段</h3>
-            <button class="modal-close" onclick="document.getElementById('config-modal').style.display='none'">&times;</button>
+            <button class="modal-close" aria-label="关闭配置片段" onclick="document.getElementById('config-modal').style.display='none'">&times;</button>
         </div>
         <div id="config-body"></div>
     </div>
@@ -107,18 +127,13 @@
 function toggleExpand(el) {
     var row = el.closest('tr');
     var detail = row.nextElementSibling;
-    if (detail.style.display !== 'none') {
-        detail.style.display = 'none';
-        el.innerHTML = '&#9654;';
-        return;
-    }
-
-    detail.style.display = '';
-    el.innerHTML = '&#9660;';
-    if (detail.dataset.loaded === '1' || detail.dataset.loading === '1') return;
+    detail.hidden = !detail.hidden;
+    el.setAttribute('aria-expanded', String(!detail.hidden));
+    if (detail.hidden || detail.dataset.loaded === '1' || detail.dataset.loading === '1') return;
 
     detail.dataset.loading = '1';
     var body = detail.querySelector('.model-provider-detail');
+    body.textContent = '正在加载站点…';
     fetch('/models/providers?model=' + encodeURIComponent(row.dataset.name), {credentials: 'same-origin'})
         .then(function(resp) {
             if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -136,46 +151,63 @@ function toggleExpand(el) {
         });
 }
 
+const modelTable = document.querySelector('#models-table tbody');
+const modelPairs = Array.from(modelTable.querySelectorAll('.model-row'), row => ({
+    row, detail: row.nextElementSibling, toggle: row.querySelector('.expand-toggle')
+}));
+// The server sends rows in descending availability order. Typing in the
+// search box should not move the forms in every expandable detail row.
+let currentSort = 'providers';
 function filterModels() {
     var vendor = document.getElementById('filter-vendor').value;
     var compat = document.getElementById('filter-compat').value;
     var fp = document.getElementById('filter-fp').value;
     var sortBy = document.getElementById('sort-by').value;
-    var tbody = document.querySelector('#models-table tbody');
-    var pairs = []; // [{row, detail}]
-    var rows = document.querySelectorAll('.model-row');
-    rows.forEach(function(r) {
-        pairs.push({row: r, detail: r.nextElementSibling});
-    });
-
-    // Sort
-    pairs.sort(function(a, b) {
-        if (sortBy === 'providers') return (parseInt(b.row.dataset.providers)||0) - (parseInt(a.row.dataset.providers)||0);
-        if (sortBy === 'latency') {
-            var la = parseInt(a.row.dataset.latency)||999999, lb = parseInt(b.row.dataset.latency)||999999;
-            return la - lb;
-        }
-        if (sortBy === 'fpscore') return (parseInt(b.row.dataset.fpscore)||0) - (parseInt(a.row.dataset.fpscore)||0);
-        return a.row.dataset.name.localeCompare(b.row.dataset.name);
-    });
-
-    // Re-order DOM
-    pairs.forEach(function(p) {
-        tbody.appendChild(p.row);
-        tbody.appendChild(p.detail);
-    });
+    var query = document.getElementById('model-search').value.trim().toLocaleLowerCase();
+    var count = document.getElementById('model-result-count');
+    var empty = document.getElementById('models-empty');
+    if (sortBy !== currentSort) {
+        modelPairs.sort(function(a, b) {
+            const x = a.row.dataset, y = b.row.dataset;
+            let diff = 0;
+            if (sortBy === 'providers') diff = y.providers - x.providers;
+            if (sortBy === 'latency') diff = (Number(x.latency) || Infinity) - (Number(y.latency) || Infinity);
+            if (sortBy === 'fpscore') diff = y.fpscore - x.fpscore;
+            return diff || x.name.localeCompare(y.name);
+        });
+        for (const {row, detail} of modelPairs) modelTable.append(row, detail);
+        modelTable.append(empty);
+        currentSort = sortBy;
+    }
 
     // Filter
-    pairs.forEach(function(p) {
+    var visible = 0;
+    modelPairs.forEach(function(p) {
         var show = true;
+        if (query && !p.row.dataset.name.toLocaleLowerCase().includes(query)) show = false;
         if (vendor && p.row.dataset.vendor !== vendor) show = false;
         if (compat && !p.row.dataset.compat) show = false;
         if (fp === 'genuine' && p.row.dataset.meets !== 'true') show = false;
         if (fp === 'has' && p.row.dataset.hasFp !== 'true') show = false;
         if (fp === 'none' && p.row.dataset.hasFp === 'true') show = false;
-        p.row.style.display = show ? '' : 'none';
-        p.detail.style.display = 'none';
+        p.row.hidden = !show;
+        if (!show && !p.detail.hidden) {
+            p.detail.hidden = true;
+            p.toggle.setAttribute('aria-expanded', 'false');
+        }
+        if (show) visible++;
     });
+    count.textContent = `显示 ${visible} / ${modelPairs.length} 个模型`;
+    empty.hidden = visible !== 0;
+}
+
+function resetModelFilters() {
+    document.getElementById('model-search').value = '';
+    document.getElementById('filter-vendor').value = '';
+    document.getElementById('filter-compat').value = '';
+    document.getElementById('filter-fp').value = '';
+    document.getElementById('sort-by').value = 'providers';
+    filterModels();
 }
 
 function showConfigFromBtn(btn) {
@@ -252,5 +284,8 @@ function copyText(btn) {
 function escapeHtml(s) {
     return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
+
+document.getElementById('model-search').addEventListener('input', filterModels);
+filterModels();
 </script>
 {{end}}

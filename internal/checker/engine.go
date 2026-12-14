@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"maps"
 	"net/http"
 	"slices"
@@ -35,7 +36,7 @@ type Engine struct {
 type CheckMode int
 
 const (
-	// ModeQuick tests only flagship models (one per vendor per provider). For scheduled checks.
+	// ModeQuick samples models according to recent demand.
 	ModeQuick CheckMode = iota
 	// ModeFull tests all models on every provider. For manual deep checks.
 	ModeFull
@@ -57,6 +58,11 @@ func clearsCatalog(err error) bool {
 
 // modelCatalog maps model IDs to their recognized non-chat kind, when supplied.
 type modelCatalog map[string]string
+
+const (
+	maxCatalogModels = 10000
+	maxModelIDBytes  = 512
+)
 
 func (c modelCatalog) add(id, kind string) {
 	current := c[id]
@@ -106,33 +112,24 @@ func (e *Engine) FetchNonChatModels(ctx context.Context, p provider.Provider) ([
 }
 
 func (e *Engine) fetchModelCatalog(ctx context.Context, baseURL, apiKey string, profile clientprofile.Config) (modelCatalog, error) {
+	e = e.ForStation()
 	if clientprofile.NormalizeMode(profile.Mode) == clientprofile.ModeAuto {
-		// Some CC/CX relays expose a different model catalog to each official
-		// client. Fetch both identities or auto mode would silently lose one
-		// family before per-model protocol selection even runs.
+		// The two catalogs can differ. Try both client profiles sequentially so
+		// one profile's refusal cannot hide models exposed by the other.
 		merged := make(modelCatalog)
 		var failures []string
 		allPersistent := true
-		type catalogResult struct {
-			mode   string
-			models modelCatalog
-			err    error
-		}
-		results := make(chan catalogResult, 2)
 		for _, mode := range []string{clientprofile.ModeCodex, clientprofile.ModeClaudeCode} {
-			go func(mode string) {
-				models, err := e.fetchModels(ctx, baseURL, apiKey, profile.WithMode(mode))
-				results <- catalogResult{mode: mode, models: models, err: err}
-			}(mode)
-		}
-		for range 2 {
-			result := <-results
-			if result.err != nil {
-				failures = append(failures, result.mode+": "+result.err.Error())
-				allPersistent = allPersistent && clearsCatalog(result.err)
+			models, err := e.fetchModels(ctx, baseURL, apiKey, profile.WithMode(mode))
+			if err != nil {
+				failures = append(failures, mode+": "+err.Error())
+				allPersistent = allPersistent && clearsCatalog(err)
+				if ctx.Err() != nil {
+					break
+				}
 				continue
 			}
-			for id, kind := range result.models {
+			for id, kind := range models {
 				merged.add(id, kind)
 			}
 		}
@@ -153,85 +150,85 @@ func (e *Engine) fetchModels(ctx context.Context, baseURL, apiKey string, profil
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	noRetry := map[int]bool{401: true, 403: true, 404: true}
-	var lastErr string
-
-	for attempt := 0; attempt < 3; attempt++ {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return nil, fmt.Errorf("new request: %w", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		profile.ApplyHeaders(req, "")
-
-		resp, err := e.Client.Do(req)
-		if err != nil {
-			// Connection-level failures (DNS, SSL, refused, ctx timeout) are almost
-			// always persistent for a dead station — fail fast instead of burning
-			// 3x the timeout retrying.
-			return nil, fmt.Errorf("%s", DiagnoseError(0, err.Error(), apiKey))
-		}
-
-		body, tooLarge, readErr := readLimited(resp.Body)
-		resp.Body.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("%s", DiagnoseError(0, readErr.Error(), apiKey))
-		}
-		if tooLarge {
-			return nil, errBodyTooLarge
-		}
-
-		if resp.StatusCode == http.StatusOK {
-			var data struct {
-				Data []struct {
-					ID   string          `json:"id"`
-					Kind json.RawMessage `json:"kind"`
-				} `json:"data"`
-			}
-			if err := json.Unmarshal(body, &data); err != nil {
-				return nil, fmt.Errorf("parse models JSON: %w", err)
-			}
-			if len(data.Data) == 0 {
-				return nil, &CatalogError{Reason: "models list empty", Clear: true}
-			}
-			models := make(modelCatalog, len(data.Data))
-			for _, m := range data.Data {
-				id := strings.TrimSpace(m.ID)
-				if id == "" {
-					continue
-				}
-				// Optional or non-string metadata must not invalidate a usable model ID.
-				var kind string
-				_ = json.Unmarshal(m.Kind, &kind)
-				kind = strings.ToLower(strings.TrimSpace(kind))
-				switch kind {
-				case "embedding", "embeddings", "rerank", "reranker", "decision":
-				default:
-					kind = ""
-				}
-				models.add(id, kind)
-			}
-			if len(models) == 0 {
-				return nil, &CatalogError{Reason: "catalog has no valid model IDs"}
-			}
-			return models, nil
-		}
-
-		lastErr = DiagnoseError(resp.StatusCode, string(body), apiKey)
-		if noRetry[resp.StatusCode] {
-			return nil, &CatalogError{Reason: lastErr, Clear: true}
-		}
-		if attempt < 2 {
-			if !waitInterval(ctx, 2*time.Second) {
-				return nil, ctx.Err()
-			}
-		}
+	// A failed catalog will be retried at the next check, never in a burst.
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return nil, fmt.Errorf("%s", lastErr)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("new request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	profile.ApplyHeaders(req, "")
+
+	resp, err := e.Client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s", DiagnoseError(0, err.Error(), apiKey))
+	}
+
+	body, tooLarge, readErr := readLimited(resp.Body)
+	resp.Body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("%s", DiagnoseError(0, readErr.Error(), apiKey))
+	}
+	if tooLarge {
+		return nil, errBodyTooLarge
+	}
+
+	if resp.StatusCode == http.StatusOK {
+		var data struct {
+			Data []struct {
+				ID   string          `json:"id"`
+				Kind json.RawMessage `json:"kind"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &data); err != nil {
+			return nil, fmt.Errorf("parse models JSON: %w", err)
+		}
+		if len(data.Data) > maxCatalogModels {
+			return nil, &CatalogError{Reason: fmt.Sprintf("catalog exceeds %d model entries", maxCatalogModels)}
+		}
+		if len(data.Data) == 0 {
+			return nil, &CatalogError{Reason: "models list empty", Clear: true}
+		}
+		models := make(modelCatalog, len(data.Data))
+		invalidIDs := 0
+		for _, m := range data.Data {
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				continue
+			}
+			if len(id) > maxModelIDBytes {
+				invalidIDs++
+				continue
+			}
+			// Optional or non-string metadata must not invalidate a usable model ID.
+			var kind string
+			_ = json.Unmarshal(m.Kind, &kind)
+			kind = strings.ToLower(strings.TrimSpace(kind))
+			switch kind {
+			case "embedding", "embeddings", "rerank", "reranker", "decision", "image", "image-generation", "video", "audio", "moderation", "classification":
+			default:
+				kind = ""
+			}
+			models.add(id, kind)
+		}
+		if len(models) == 0 {
+			return nil, &CatalogError{Reason: "catalog has no valid model IDs"}
+		}
+		if invalidIDs > 0 {
+			return models, &CatalogError{Reason: fmt.Sprintf("catalog contains %d model IDs longer than %d bytes", invalidIDs, maxModelIDBytes)}
+		}
+		return models, nil
+	}
+
+	reason := diagnoseResponse(resp, string(body), apiKey)
+	_, clear := classifyModelFailure(resp.StatusCode, reason)
+	return nil, &CatalogError{
+		Reason: reason,
+		Clear:  clear || resp.StatusCode == 404,
+	}
 }
 
 func waitInterval(ctx context.Context, d time.Duration) bool {
@@ -245,89 +242,145 @@ func waitInterval(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// TestModel runs the basic test on a single model.
-// For GPT-5+ models, tries responses API first (OpenAI's default).
-// If any format returns 400, falls back to the other format.
-func (e *Engine) TestModel(ctx context.Context, baseURL, apiKey, modelID, apiFormat string, profile clientprofile.Config) *TestResult {
-	// Pick a random question to avoid sending the same prompt to every model
-	q := RandomTestQuestion()
+const streamFormat = "responses-stream"
 
-	// GPT-5+ and codex models prefer responses API
-	resolvedMode := profile.ModeFor(modelID)
-	effectiveFormat := apiFormat
-	if resolvedMode == provider.ClientModeCodex {
-		effectiveFormat = "responses"
-	} else if resolvedMode == provider.ClientModeClaudeCode {
-		effectiveFormat = "anthropic"
-	} else if effectiveFormat == "" || effectiveFormat == "chat" {
-		low := strings.ToLower(modelID)
+func preferredFormat(model, configured string, profile clientprofile.Config) string {
+	if profile.ModeFor(model) == provider.ClientModeGeneric {
+		low := strings.ToLower(model)
 		if strings.Contains(low, "gpt-5") || strings.Contains(low, "codex") {
-			effectiveFormat = "responses"
+			return "responses"
 		}
 	}
+	return (ChatOptions{APIFormat: configured, Profile: profile}).format(model)
+}
 
-	r, chatErr := Chat(ctx, e.Client, baseURL, apiKey, modelID, q.Prompt, ChatOptions{
-		APIFormat: effectiveFormat,
-		Profile:   profile.WithMode(resolvedMode),
-		MaxTokens: 200,
-	})
-
-	if chatErr != nil {
-		return &TestResult{Model: modelID, Vendor: provider.IdentifyVendor(modelID), Status: "error", Error: chatErr.Error()}
+// Reuse the successful protocol for confirmation, regression and self-ID.
+// Each invocation makes a single attempt, including on stream-only relays.
+func (e *Engine) ask(ctx context.Context, baseURL, key, model, prompt, format string, profile clientprofile.Config) *ChatResponse {
+	if format == streamFormat {
+		start := time.Now()
+		sample, ok := responsesSample(ctx, e.Client, baseURL, key, model, prompt, profile, withoutTools)
+		reply := &ChatResponse{Elapsed: time.Since(start), Error: sample.reason}
+		if ok != nil && *ok && strings.TrimSpace(sample.text.String()) != "" {
+			reply.OK, reply.Content, reply.Code = true, sample.text.String(), http.StatusOK
+		} else if reply.Error == "" {
+			reply.Error = "流式响应缺少文本"
+		}
+		return reply
 	}
+	reply, err := Chat(ctx, e.Client, baseURL, key, model, prompt, ChatOptions{APIFormat: format, Profile: profile, MaxTokens: 200})
+	if err != nil {
+		return &ChatResponse{Error: err.Error()}
+	}
+	if reply.OK && strings.TrimSpace(reply.Content) == "" {
+		reply.OK = false
+		reply.Error = "响应缺少最终回答"
+	}
+	return reply
+}
+
+// TestModel confirms an incorrect first answer using a different question.
+func (e *Engine) TestModel(ctx context.Context, baseURL, apiKey, modelID, apiFormat string, profile clientprofile.Config) *TestResult {
+	e = e.ForStation()
+	// Rotate through a versioned fixed pool. A model is tested on two independent
+	// questions before its answer accuracy affects routing, while avoiding one
+	// highly repeated prompt across an entire catalog run.
+	pool := TestPromptPool
+	if len(pool) == 0 {
+		pool = []TestQuestion{{Prompt: TestPrompt, Expected: CorrectNum}}
+	}
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(modelID + "\x00" + strings.TrimRight(baseURL, "/")))
+	_, _ = hash.Write([]byte(fmt.Sprintf("\x00%d", time.Now().Unix()/30)))
+	poolIndex := int(hash.Sum32() % uint32(len(pool)))
+	q := pool[poolIndex]
+
+	resolvedMode := profile.ModeFor(modelID)
+	profile = profile.WithMode(resolvedMode)
+	effectiveFormat := preferredFormat(modelID, apiFormat, profile)
+	verifiedFormat := effectiveFormat
+	r := e.ask(ctx, baseURL, apiKey, modelID, q.Prompt, effectiveFormat, profile)
 
 	// If failed, try the other format. 404 is included so a model that's gone on
 	// the preferred wire format (e.g. responses) still gets checked on the other
 	// (chat) before being declared dead — capability probing records which format
 	// actually works so routing can stay format-aware.
-	if resolvedMode == provider.ClientModeGeneric && !r.OK && (r.Code == 400 || r.Code == 404 || r.Code == 500) {
+	if resolvedMode == provider.ClientModeGeneric && !r.OK && (r.Code == 400 || r.Code == 404) {
 		altFormat := "responses"
 		if effectiveFormat == "responses" {
 			altFormat = "chat"
 		}
-		r2, _ := Chat(ctx, e.Client, baseURL, apiKey, modelID, q.Prompt, ChatOptions{
-			APIFormat: altFormat,
-			Profile:   profile.WithMode(resolvedMode),
-			MaxTokens: 200,
-		})
-		if r2 != nil && r2.OK {
-			r = r2
-		}
+		r2 := e.ask(ctx, baseURL, apiKey, modelID, q.Prompt, altFormat, profile)
+		r = r2
+		verifiedFormat = altFormat
 	}
 
 	// Some providers support only streaming Responses. Verify the same question
 	// through that wire format before excluding a requested model.
 	if !r.OK && (r.Code == 400 || r.Code == 404 || r.Code == 422) && resolvedMode != provider.ClientModeClaudeCode &&
-		(e.Demand[modelID].Responses > 0 || effectiveFormat == "responses") {
-		start := time.Now()
-		sample, ok := responsesSample(ctx, e.Client, baseURL, apiKey, modelID, q.Prompt, profile, withoutTools)
-		if ok != nil && *ok && sample != nil && sample.text.Len() > 0 {
-			r = &ChatResponse{OK: true, Content: sample.text.String(), Elapsed: time.Since(start), Code: 200}
+		(e.Demand[modelID].Responses > 0 || effectiveFormat == "responses" || verifiedFormat == "responses" && strings.Contains(strings.ToLower(r.Error), "stream")) {
+		verifiedFormat = streamFormat
+		r = e.ask(ctx, baseURL, apiKey, modelID, q.Prompt, verifiedFormat, profile)
+	}
+
+	questionIDs := []string{fmt.Sprintf("arithmetic_v1_%02d", poolIndex+1)}
+	// The probe asks for a number. Refusals, links and other non-answers
+	// provide no arithmetic evidence and must not trigger a second question.
+	validateNumber := func(reply *ChatResponse) {
+		if reply.OK && !hasNumericAnswer(reply.Content) {
+			reply.OK = false
+			content := reply.Content
+			if apiKey != "" {
+				content = strings.ReplaceAll(content, apiKey, "[redacted]")
+			}
+			reply.Error = "未返回有效数值 · " + TruncateRunes(content, 120)
 		}
+	}
+	validateNumber(r)
+	correct := r.OK && CheckNum(r.Content, q.Expected, 0.01)
+	if r.OK && !correct && ctx.Err() == nil && len(pool) > 1 {
+		// A single wrong answer is weak evidence. Ask a different question before
+		// lowering routing priority, and require both answers to be wrong.
+		second := pool[(poolIndex+1)%len(pool)]
+		secondID := fmt.Sprintf("arithmetic_v1_%02d", (poolIndex+1)%len(pool)+1)
+		questionIDs = append(questionIDs, secondID)
+		secondResponse := e.ask(ctx, baseURL, apiKey, modelID, second.Prompt, verifiedFormat, profile)
+		validateNumber(secondResponse)
+		if !secondResponse.OK {
+			r.OK = false
+			r.Error = "首题答错，复核未完成 · " + secondResponse.Error
+		} else {
+			correct = CheckNum(secondResponse.Content, second.Expected, 0.01)
+			answerForResult := fmt.Sprintf("首题：%s\n复核：%s", r.Content, secondResponse.Content)
+			r.Content = answerForResult
+		}
+		r.Elapsed += secondResponse.Elapsed
 	}
 
 	result := &TestResult{
-		Model:     modelID,
-		Vendor:    provider.IdentifyVendor(modelID),
-		LatencyMs: r.Elapsed.Milliseconds(),
+		ProbeFormat: verifiedFormat,
+		Model:       modelID,
+		Vendor:      provider.IdentifyVendor(modelID),
+		LatencyMs:   r.Elapsed.Milliseconds(),
+		QuestionID:  strings.Join(questionIDs, ","), QuestionVersion: 1,
 	}
 
 	if r.OK {
 		result.Status = "ok"
 		result.Answer = TruncateRunes(r.Content, 300)
-		result.Correct = CheckNum(r.Content, q.Expected, 0.01)
+		result.Correct = correct
 		result.HasReasoning = r.Reasoning != ""
 	} else {
 		result.Status = "error"
 		result.Error = r.Error
 	}
-
 	return result
 }
 
 // TestProvider tests models on a single provider sequentially.
-// In ModeQuick, only tests flagship models (one per vendor).
+// Quick checks use flagships only when there is no global demand.
 func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode CheckMode, logFn func(string)) *ProviderResult {
+	e = e.ForStation()
 	ctx = provider.WithOutboundProxy(ctx, p.UseOutboundProxy)
 	result := &ProviderResult{
 		Provider: p.Name,
@@ -351,7 +404,6 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 		logFn(fmt.Sprintf("%s: model catalogue is reachable, no chat models to check", p.Name))
 		return result
 	}
-
 	// Preserve active models under the cap, then distribute the remaining budget
 	// across vendors. With no traffic or watch list, quick checks use flagships.
 	var active, cold []string
@@ -401,7 +453,7 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 	case capped:
 		logFn(fmt.Sprintf("%s: %d models found, tracking top %d", p.Name, len(filtered), len(models)))
 	case mode == ModeQuick:
-		logFn(fmt.Sprintf("%s: %d models found, testing %d flagships", p.Name, len(filtered), len(models)))
+		logFn(fmt.Sprintf("%s: %d models found, testing %d quick samples", p.Name, len(filtered), len(models)))
 	default:
 		logFn(fmt.Sprintf("%s: %d models, full test", p.Name, len(models)))
 	}
@@ -468,11 +520,14 @@ func (e *Engine) TestProvider(ctx context.Context, p provider.Provider, mode Che
 
 // RunCheck runs the test on all providers concurrently.
 // onResult is called as each provider finishes (from the provider's goroutine).
-func (e *Engine) RunCheck(ctx context.Context, providers []provider.Provider, mode CheckMode, logFn func(string), onResult func(context.Context, *ProviderResult)) {
+func (e *Engine) RunCheck(ctx context.Context, providers []provider.Provider, mode CheckMode, logFn func(string), onResult func(context.Context, *ProviderResult, *Engine)) {
 	sem := make(chan struct{}, max(1, e.MaxConcurrency))
 	var wg sync.WaitGroup
 
 	for _, p := range providers {
+		if p.Disabled {
+			continue
+		}
 		wg.Add(1)
 		go func(p provider.Provider) {
 			defer wg.Done()
@@ -492,9 +547,10 @@ func (e *Engine) RunCheck(ctx context.Context, providers []provider.Provider, mo
 			if providerCtx.Err() != nil {
 				return
 			}
-			pr := e.TestProvider(providerCtx, p, mode, logFn)
+			station := e.ForStation()
+			pr := station.TestProvider(providerCtx, p, mode, logFn)
 			if onResult != nil {
-				onResult(providerCtx, pr)
+				onResult(providerCtx, pr, station)
 			}
 		}(p)
 	}
@@ -506,7 +562,7 @@ func (e *Engine) RunCheck(ctx context.Context, providers []provider.Provider, mo
 func (e *Engine) RunBasicCheck(ctx context.Context, providers []provider.Provider, logFn func(string)) []*ProviderResult {
 	var mu sync.Mutex
 	var results []*ProviderResult
-	e.RunCheck(ctx, providers, ModeFull, logFn, func(_ context.Context, pr *ProviderResult) {
+	e.RunCheck(ctx, providers, ModeFull, logFn, func(_ context.Context, pr *ProviderResult, _ *Engine) {
 		mu.Lock()
 		results = append(results, pr)
 		mu.Unlock()

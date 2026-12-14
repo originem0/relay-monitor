@@ -167,6 +167,11 @@ func main() {
 		runServe(ctx, cfg, engine, providers)
 		return
 	}
+	versionCtx, cancelVersionRefresh := context.WithTimeout(ctx, 10*time.Second)
+	if err := clientprofile.RefreshLatestVersions(versionCtx); err != nil {
+		log.Printf("[clientprofile] latest CLI version refresh failed: %v", err)
+	}
+	cancelVersionRefresh()
 
 	providers = slices.DeleteFunc(providers, func(p provider.Provider) bool { return p.Disabled })
 	// CLI modes below
@@ -187,9 +192,21 @@ func main() {
 		return
 	}
 	if fingerprint {
-		for _, p := range providers {
-			for _, r := range engine.RunFingerprintAll(ctx, p, func(msg string) { tprint("%s", msg) }) {
-				fmt.Printf("%s/%s: %d/10 · %s\n", p.Name, r.Model, r.TotalScore, provider.AssessmentLabel(r.Verdict))
+		plan, err := store.ReadFingerprintPlan(filepath.Join(cfg.DataDir, "relay-monitor.db"), providers)
+		if err != nil {
+			log.Fatalf("读取巡检记录失败，未发送请求。请先完成面板巡检。%v", err)
+		}
+		tprint("能力回归 · %d 站 · %d 个模型", plan.Selected, plan.Models)
+		for i, site := range plan.Stations {
+			if ctx.Err() != nil {
+				break
+			}
+			if site.Skip != "" {
+				tprint("%s · 跳过 · %s", site.Name, site.Skip)
+				continue
+			}
+			for _, r := range engine.RunFingerprintModels(ctx, providers[i], site.Targets, func(msg string) { tprint("%s", msg) }) {
+				fmt.Printf("%s/%s · %d 分 · %s\n", site.Name, r.Model, r.TotalScore, provider.AssessmentLabel(r.Verdict))
 			}
 		}
 		return
@@ -225,6 +242,7 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	var workers sync.WaitGroup
+	workers.Go(func() { clientprofile.RunVersionUpdater(ctx) })
 	// Open SQLite
 	dbPath := filepath.Join(cfg.DataDir, "relay-monitor.db")
 	for _, lockPath := range []string{dbPath + ".lock", cfg.ProvidersFile + ".lock"} {
@@ -234,15 +252,18 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 		}
 		defer lock.Close()
 	}
-	providers, err = config.LoadProviders(cfg.ProvidersFile)
-	if err != nil {
-		log.Fatalf("load providers: %v", err)
-	}
 	st, err := store.New(dbPath)
 	if err != nil {
 		log.Fatalf("open database: %v", err)
 	}
 	defer st.Close()
+	if err := server.RecoverProviderCommit(st, cfg.ProvidersFile); err != nil {
+		log.Fatalf("recover provider configuration: %v", err)
+	}
+	providers, err = config.LoadProviders(cfg.ProvidersFile)
+	if err != nil {
+		log.Fatalf("load providers: %v", err)
+	}
 
 	if err := st.Cleanup(cfg.RetentionDays); err != nil {
 		log.Printf("cleanup: %v", err)
@@ -271,6 +292,17 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 			log.Fatalf("bind provider %q: %v", prov.Name, err)
 		}
 	}
+	if _, statErr := os.Stat(cfg.ProvidersFile); statErr == nil {
+		names := make([]string, len(providers))
+		for i, prov := range providers {
+			names[i] = prov.Name
+		}
+		if err := st.DeleteProvidersExcept(names); err != nil {
+			log.Fatalf("reconcile removed providers: %v", err)
+		}
+	} else if !os.IsNotExist(statErr) {
+		log.Fatalf("stat providers file: %v", statErr)
+	}
 	// Create server
 	srv, err := server.New(cfg, st, engine, providers)
 	if err != nil {
@@ -297,7 +329,7 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 		log.Printf("Proxy: http://%s/v1", cfg.Listen)
 	}
 
-	// Create scheduler: 8h interval, full test (not quick).
+	// Start a scheduled full check only when due.
 	// The callback re-reads the live provider list on every tick. Closing over
 	// the startup slice would freeze the scheduler on a snapshot taken at boot,
 	// so anything added, edited, disabled or deleted through the dashboard would
@@ -319,9 +351,8 @@ func runServe(ctx context.Context, cfg *config.AppConfig, engine *checker.Engine
 	if err != nil {
 		log.Printf("read last scheduled check: %v", err)
 	}
-	if n, err := st.CurrentResultsCount(); err != nil || n == 0 {
-		last = time.Time{}
-	}
+	// An empty snapshot after a failed check still has a scheduled timestamp.
+	// Repeated restarts must not launch another sweep before the interval.
 	workers.Go(func() { sched.Start(ctx, last) })
 	err = srv.Serve(ctx, listener)
 	stop()

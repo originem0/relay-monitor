@@ -260,6 +260,7 @@ func TestProxyRequestSkipsHalfOpenProviderWithProbeInProgress(t *testing.T) {
 		StreamFirstByteTimeout: config.Duration{Duration: 2 * time.Second},
 		StreamIdleTimeout:      config.Duration{Duration: 2 * time.Second},
 		MaxRetries:             1,
+		RetryUncertain:         true,
 	}
 	p := New(cfg, &http.Client{Timeout: 2 * time.Second}, nil)
 	t.Cleanup(func() { p.Traces().Stop() })
@@ -410,6 +411,7 @@ func TestProxyRequestRetriesNextProviderOnUpstream413(t *testing.T) {
 		StreamFirstByteTimeout: config.Duration{Duration: 2 * time.Second},
 		StreamIdleTimeout:      config.Duration{Duration: 2 * time.Second},
 		MaxRetries:             1,
+		RetryUncertain:         true,
 	}
 	p := New(cfg, &http.Client{Timeout: 2 * time.Second}, nil)
 	t.Cleanup(func() { p.Traces().Stop() })

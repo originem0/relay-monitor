@@ -4,8 +4,9 @@ package config
 
 import (
 	"errors"
-	"golang.org/x/sys/unix"
 	"os"
+
+	"golang.org/x/sys/unix"
 )
 
 func lockFile(f *os.File) error {
@@ -14,4 +15,13 @@ func lockFile(f *os.File) error {
 		return ErrInUse
 	}
 	return err
+}
+
+func syncDirectory(path string) error {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return unix.Fsync(fd)
 }

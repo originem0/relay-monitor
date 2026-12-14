@@ -51,3 +51,55 @@ func TestLatestProviderChecksLoadsLegacyModelsAndRecordsCatalogFailures(t *testi
 		t.Fatalf("old result resurfaced after changing credentials: %+v, %v", checks, err)
 	}
 }
+
+func TestStationHistoryBackfillsAndSurvivesReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	st, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := provider.Provider{Name: "site", BaseURL: "https://example.org/v1", APIKey: "key"}
+	id, err := st.BindProvider(p.Name, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := func(run, state, problem string) {
+		t.Helper()
+		if err := st.InsertCheckRun(run, "quick", "manual"); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ApplyProviderCheck(run, id, nil, false, false, state, 0, problem); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.FinishCheckRun(run, 1, 0, 0, 0, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("old", "error", "directory failure")
+	if _, err := st.db.Exec("DROP TABLE provider_check_history"); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	save("new", "catalog-only", "")
+	old, err := st.RunProviderChecks("old")
+	if err != nil || len(old) != 1 || old[0].CatalogError != "directory failure" || old[0].Name != "site" {
+		t.Fatalf("history: %+v %v", old, err)
+	}
+	current, err := st.LatestProviderChecks(id)
+	if err != nil || current[id].RunID != "new" {
+		t.Fatalf("latest: %+v %v", current, err)
+	}
+	if _, err := st.db.Exec("DELETE FROM check_runs WHERE id='old'"); err != nil {
+		t.Fatal(err)
+	}
+	if old, err = st.RunProviderChecks("old"); err != nil || len(old) != 0 {
+		t.Fatalf("expired history: %+v %v", old, err)
+	}
+}

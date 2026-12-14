@@ -12,6 +12,7 @@ providers.json
 proxy-api.key
 .proxy-key-*
 .providers-*
+.state-*
 
 # 备份二进制与运行日志（手动快照流产生，不进 git 也不该堆在工作区）
 *.bak
@@ -21,3 +22,4 @@ config.toml
 relay-monitor.bak.*
 *.db.lock
 providers.json.lock
+providers.json.pending

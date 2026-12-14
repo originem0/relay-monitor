@@ -21,11 +21,31 @@ type Store struct {
 }
 
 func New(dbPath string) (*Store, error) {
-	// Ensure directory exists
+	// The database contains operational traffic and synthetic model outputs.
+	// Keep configured data directories private and pre-create the database with
+	// restrictive permissions so SQLite creates WAL sidecars from a private file.
 	dir := filepath.Dir(dbPath)
 	if dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0750); err != nil {
+		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, err
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			return nil, fmt.Errorf("secure database directory: %w", err)
+		}
+	}
+	file, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("create private database: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(dbPath, 0600); err != nil {
+		return nil, fmt.Errorf("secure database file: %w", err)
+	}
+	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if err := secureExistingFile(sidecar); err != nil {
+			return nil, fmt.Errorf("secure database sidecar %s: %w", sidecar, err)
 		}
 	}
 
@@ -50,12 +70,24 @@ func New(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if err := secureExistingFile(sidecar); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("secure database sidecar %s: %w", sidecar, err)
+		}
+	}
 
 	// Idempotent column-add migrations. addColumn ignores the expected
 	// "duplicate column" error (the column already exists) but surfaces anything
 	// else — a real migration failure used to be swallowed here, silently leaving
 	// the schema wrong until an INSERT failed with "no such column".
 	migrations := []string{
+		`ALTER TABLE check_results ADD COLUMN probe_format TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE current_results ADD COLUMN probe_format TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_results ADD COLUMN question_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_results ADD COLUMN question_version INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE current_results ADD COLUMN question_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE current_results ADD COLUMN question_version INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE capabilities ADD COLUMN responses_optional_tools BOOLEAN`,
 		`ALTER TABLE capabilities ADD COLUMN responses_optional_tools_at DATETIME`,
 		`ALTER TABLE providers ADD COLUMN balance_checked_at DATETIME`,
@@ -65,6 +97,8 @@ func New(dbPath string) (*Store, error) {
 		`ALTER TABLE providers ADD COLUMN evidence_key TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE fingerprint_results ADD COLUMN evidence_key TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE providers ADD COLUMN last_error TEXT DEFAULT ''`,
+		`ALTER TABLE latest_provider_checks ADD COLUMN planned_count INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE provider_check_history ADD COLUMN planned_count INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE capabilities ADD COLUMN chat_tested_at DATETIME`,
 		`ALTER TABLE capabilities ADD COLUMN responses_basic BOOLEAN`,
 		`ALTER TABLE capabilities ADD COLUMN responses_streaming BOOLEAN`,
@@ -89,6 +123,8 @@ func New(dbPath string) (*Store, error) {
 
 	// Backfill migrations (idempotent UPDATEs); a failure here is worth surfacing.
 	backfills := []string{
+		`UPDATE latest_provider_checks SET planned_count=models_count WHERE planned_count=0 AND status NOT IN ('error','incomplete')`,
+		`UPDATE provider_check_history SET planned_count=models_count WHERE planned_count=0 AND status NOT IN ('error','incomplete')`,
 		`UPDATE capabilities SET chat_tested_at = tested_at WHERE chat_tested_at IS NULL AND (streaming IS NOT NULL OR tool_use IS NOT NULL)`,
 		`UPDATE capabilities SET responses_tested_at = tested_at WHERE responses_tested_at IS NULL AND (responses_basic IS NOT NULL OR responses_streaming IS NOT NULL OR responses_tool_use IS NOT NULL)`,
 	}
@@ -110,6 +146,13 @@ func New(dbPath string) (*Store, error) {
 	}
 
 	return s, nil
+}
+
+func secureExistingFile(path string) error {
+	if err := os.Chmod(path, 0600); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -174,8 +217,8 @@ func (s *Store) seedCurrentResultsFromHistoryIfEmpty() error {
 			       ROW_NUMBER() OVER (PARTITION BY provider_id, run_id, model ORDER BY id DESC) AS duplicate
 			FROM eligible
 		)
-		INSERT INTO current_results(provider_id,run_id,model,vendor,status,correct,answer,latency_ms,error_msg,has_reasoning,checked_at)
-		SELECT provider_id,run_id,model,vendor,status,correct,answer,latency_ms,error_msg,has_reasoning,checked_at
+		INSERT INTO current_results(provider_id,run_id,model,vendor,status,correct,answer,latency_ms,error_msg,has_reasoning,probe_format,checked_at)
+		SELECT provider_id,run_id,model,vendor,status,correct,answer,latency_ms,error_msg,has_reasoning,probe_format,checked_at
 		FROM ranked WHERE run_order=latest AND duplicate=1 AND checked_at >= datetime('now','-48 hours')
 	`)
 	return err

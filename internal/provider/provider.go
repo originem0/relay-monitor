@@ -225,6 +225,11 @@ var skipExact = map[string]bool{
 var skipKeywords = []string{
 	"embed", "rerank", "tts", "whisper", "dall-e",
 	"stable-diffusion", "midjourney", "suno", "kling", "imagine",
+	// Some OpenAI-compatible catalogs omit kind metadata for non-chat models.
+	// These observed model families have dedicated image, audio, vector,
+	// decision, or safety interfaces and should not fail a chat probe.
+	"gpt-image", "recraft", "kolors", "diffusion", "heygen",
+	"bge-", "asr-", "decision", "decide", "-guard", "moderation",
 }
 
 // ShouldSkip returns true if the model should be excluded from testing

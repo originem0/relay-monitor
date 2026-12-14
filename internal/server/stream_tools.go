@@ -52,7 +52,7 @@ func (s *Server) handleStreamToolsCheck(w http.ResponseWriter, r *http.Request) 
 	var targets []target
 	for _, row := range rows {
 		p, ok := configured[row.ProviderName]
-		if ok && !p.Disabled && !p.RoutePaused && row.Correct && row.Status == "ok" && time.Since(row.CheckedAt) <= 48*time.Hour && provider.ResolveClientMode(p.ClientMode, model) != provider.ClientModeClaudeCode {
+		if ok && !p.Disabled && !p.RoutePaused && row.Status == "ok" && row.Correct && time.Since(row.CheckedAt) <= 48*time.Hour && provider.ResolveClientMode(p.ClientMode, model) != provider.ClientModeClaudeCode {
 			targets = append(targets, target{p, row.ProviderID})
 		}
 	}
@@ -85,16 +85,17 @@ func (s *Server) handleStreamToolsCheck(w http.ResponseWriter, r *http.Request) 
 				status = "partial"
 				continue
 			}
+			client := s.engine.ForStation().Client
 			start := time.Now()
 			var result *bool
 			var reason, timing string
 			if roundTrip {
-				report := checker.ProbeToolRoundTrip(pctx, s.engine.Client, t.p, model, required, shape)
+				report := checker.ProbeToolRoundTrip(pctx, client, t.p, model, required, shape)
 				result, reason = report.Passed, report.Reason
 				turns += len(report.Turns)
 				timing = formatProbeTimings(report.Turns)
 			} else {
-				result, reason = checker.ProbeResponsesStreamTools(pctx, s.engine.Client, t.p.BaseURL, t.p.APIKey, model, t.p.ClientProfile(), required)
+				result, reason = checker.ProbeResponsesStreamTools(pctx, client, t.p.BaseURL, t.p.APIKey, model, t.p.ClientProfile(), required)
 			}
 			release()
 			r := store.CheckResultInput{Model: model, Vendor: provider.IdentifyVendor(model), LatencyMs: time.Since(start).Milliseconds(), Status: "error"}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"relay-monitor/internal/clientprofile"
@@ -20,7 +22,7 @@ import (
 func TestCatalogAuthorityUsesActualErrors(t *testing.T) {
 	subset := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("anthropic-version") != "" {
-			w.WriteHeader(401)
+			http.Error(w, "Invalid token", http.StatusUnauthorized)
 			return
 		}
 		io.WriteString(w, `{"data":[{"id":"m"},{"id":"m"},{"id":""}]}`)
@@ -40,6 +42,23 @@ func TestCatalogAuthorityUsesActualErrors(t *testing.T) {
 	r = e.TestProvider(context.Background(), p, ModeFull, func(string) {})
 	if r.ClearSnapshot || r.Error == "" {
 		t.Fatalf("transport error acquired authority: %s", r.Error)
+	}
+}
+
+func TestCatalogRejectsOverlongModelIDsWithoutAdoptingPartialList(t *testing.T) {
+	longID := strings.Repeat("x", maxModelIDBytes+1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"data":[{"id":"valid-model"},{"id":%q}]}`, longID)
+	}))
+	defer upstream.Close()
+	e := Engine{Client: upstream.Client()}
+	models, err := e.FetchModels(context.Background(), upstream.URL, "test", clientprofile.Config{})
+	var catalogErr *CatalogError
+	if !errors.As(err, &catalogErr) || catalogErr.Clear {
+		t.Fatalf("catalog error=%v, want non-clearing invalid-catalog error", err)
+	}
+	if len(models) != 1 || models[0] != "valid-model" {
+		t.Fatalf("models=%v, want only valid model for diagnostics", models)
 	}
 }
 

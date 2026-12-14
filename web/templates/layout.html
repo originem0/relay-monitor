@@ -32,12 +32,12 @@
             {{end}}
         </div>
         <button class="btn btn-sm btn-primary"
-                hx-post="/api/v1/check/trigger?mode=full"
+                hx-post="/api/v1/check/trigger?mode=full" hx-confirm="将向全部启用站点发起全量巡检并产生用量，继续吗？" hx-disabled-elt="this"
                 hx-swap="none">
             全量检测
         </button>
         <button class="btn btn-sm"
-                hx-post="/api/v1/check/trigger?mode=quick"
+                hx-post="/api/v1/check/trigger?mode=quick" hx-confirm="将向全部启用站点查询目录并抽测模型，继续吗？" hx-disabled-elt="this"
                 hx-swap="none">
             快速检测
         </button>
@@ -126,6 +126,12 @@
         };
     }
 
+    document.body.addEventListener('htmx:responseError', function (event) {
+        const xhr = event.detail.xhr;
+        if (event.detail.elt.closest('.status-bar, #fp-btn')) {
+            statusText.textContent = xhr.status === 409 ? '已有检测任务，请等待结束' : '无法启动检测，请检查最近检测记录';
+        }
+    });
     connectSSE();
 })();
 </script>

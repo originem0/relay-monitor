@@ -17,8 +17,8 @@ func TestChatAutoUsesCodexResponsesProfile(t *testing.T) {
 		if r.URL.Path != "/v1/responses" {
 			t.Fatalf("path = %s, want /v1/responses", r.URL.Path)
 		}
-		if got := r.Header.Get("User-Agent"); got != clientprofile.DefaultCodexUserAgent {
-			t.Fatalf("User-Agent = %q, want %q", got, clientprofile.DefaultCodexUserAgent)
+		if got := r.Header.Get("User-Agent"); got != clientprofile.CodexUserAgent() {
+			t.Fatalf("User-Agent = %q, want %q", got, clientprofile.CodexUserAgent())
 		}
 		if got := r.Header.Get("originator"); got != "codex_cli_rs" {
 			t.Fatalf("originator = %q", got)
@@ -52,8 +52,8 @@ func TestChatAutoUsesClaudeMessagesProfile(t *testing.T) {
 		if r.URL.Path != "/v1/messages" {
 			t.Fatalf("path = %s, want /v1/messages", r.URL.Path)
 		}
-		if got := r.Header.Get("User-Agent"); got != clientprofile.DefaultClaudeCodeUserAgent {
-			t.Fatalf("User-Agent = %q, want %q", got, clientprofile.DefaultClaudeCodeUserAgent)
+		if got := r.Header.Get("User-Agent"); got != clientprofile.ClaudeCodeUserAgent() {
+			t.Fatalf("User-Agent = %q, want %q", got, clientprofile.ClaudeCodeUserAgent())
 		}
 		if r.Header.Get("anthropic-version") != "2023-06-01" || r.Header.Get("anthropic-beta") == "" {
 			t.Fatalf("missing Anthropic headers: %#v", r.Header)
@@ -108,7 +108,7 @@ func TestDiagnoseErrorPreserves403PolicyMessage(t *testing.T) {
 
 func TestAnthropicCapabilityProbesUseMessagesProtocol(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/messages" || r.Header.Get("User-Agent") != clientprofile.DefaultClaudeCodeUserAgent {
+		if r.URL.Path != "/v1/messages" || r.Header.Get("User-Agent") != clientprofile.ClaudeCodeUserAgent() {
 			t.Fatalf("unexpected request: %s %#v", r.URL.Path, r.Header)
 		}
 		var body map[string]any
@@ -140,9 +140,9 @@ func TestFetchModelsAutoMergesCodexAndClaudeCatalogs(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Header.Get("User-Agent") {
-		case clientprofile.DefaultCodexUserAgent:
+		case clientprofile.CodexUserAgent():
 			w.Write([]byte(`{"data":[{"id":"gpt-5.6-sol"}]}`))
-		case clientprofile.DefaultClaudeCodeUserAgent:
+		case clientprofile.ClaudeCodeUserAgent():
 			w.Write([]byte(`{"data":[{"id":"sonnet5"},{"id":"gpt-5.6-sol"}]}`))
 		default:
 			t.Fatalf("unexpected User-Agent: %q", r.Header.Get("User-Agent"))

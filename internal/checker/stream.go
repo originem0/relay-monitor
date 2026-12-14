@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -152,7 +151,8 @@ func (p responsesProbe) send(ctx context.Context, body map[string]any, requireTo
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return streamOutcome{ok: classifyCapabilityStatus(resp.StatusCode), reason: fmt.Sprintf("上游 HTTP %d", resp.StatusCode)}
+		body, _, _ := readLimited(resp.Body)
+		return streamOutcome{ok: classifyCapabilityStatus(resp.StatusCode), reason: diagnoseResponse(resp, string(body), p.key)}
 	}
 	media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if media != "text/event-stream" {

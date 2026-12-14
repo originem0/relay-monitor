@@ -31,6 +31,11 @@ func adminHandler(cfg *config.AppConfig, mux http.Handler) http.Handler {
 	protected := http.NewCrossOriginProtection().Handler(mux)
 	external, _ := url.Parse(cfg.ExternalURL)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer, _, peerErr := net.SplitHostPort(r.RemoteAddr)
+		peerLoopback := peerErr == nil && net.ParseIP(peer).IsLoopback()
+		host := (&url.URL{Host: r.Host}).Hostname()
+		localHost := strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+		configuredHost := external != nil && external.Host != "" && strings.EqualFold(r.Host, external.Host)
 		if cfg.AdminPassword != "" {
 			user, password, ok := r.BasicAuth()
 			if !ok || user != "admin" || subtle.ConstantTimeCompare([]byte(password), []byte(cfg.AdminPassword)) != 1 {
@@ -38,14 +43,21 @@ func adminHandler(cfg *config.AppConfig, mux http.Handler) http.Handler {
 				http.Error(w, "administrator authentication required", http.StatusUnauthorized)
 				return
 			}
+			// The service itself speaks plain HTTP. A remote Basic credential is
+			// accepted only when TLS terminates in this process, or through a local
+			// reverse proxy configured with an HTTPS external URL.
+			if !peerLoopback && r.TLS == nil {
+				http.Error(w, "remote administrator access requires HTTPS", http.StatusForbidden)
+				return
+			}
+			if peerLoopback && !localHost && (!configuredHost || external.Scheme != "https") {
+				http.Error(w, "administrator access denied", http.StatusForbidden)
+				return
+			}
 		} else {
 			// A loopback reverse proxy supplies its own authentication. Check both
 			// peer and Host so browsers cannot reach the local UI via arbitrary DNS names.
-			peer, _, err := net.SplitHostPort(r.RemoteAddr)
-			host := (&url.URL{Host: r.Host}).Hostname()
-			localHost := strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
-			configuredHost := external != nil && external.Host != "" && strings.EqualFold(r.Host, external.Host)
-			if err != nil || !net.ParseIP(peer).IsLoopback() || (!localHost && !configuredHost) {
+			if peerErr != nil || !peerLoopback || (!localHost && !configuredHost) {
 				http.Error(w, "administrator access denied", http.StatusForbidden)
 				return
 			}
@@ -102,7 +114,11 @@ type ProviderCard struct {
 	URL            string
 	ModelsOK       int
 	ModelsTotal    int
-	AvgLatencyMs   float64
+	AvgSeconds     float64
+	Group          string
+	Outcome        string
+	Client         string
+	Egress         string
 	Health         int
 	Balance        *float64
 	LowBalance     bool
@@ -120,8 +136,13 @@ type ProviderCard struct {
 
 type providerCheckView struct {
 	store.ProviderCheckRow
-	ModeLabel string
-	Summary   string
+	ModeLabel     string
+	Summary       string
+	Coverage      string
+	CauseLabel    string
+	Cause         string
+	CauseModel    string
+	PlanEstimated bool
 }
 
 func describeProviderCheck(check store.ProviderCheckRow) *providerCheckView {
@@ -132,11 +153,26 @@ func describeProviderCheck(check store.ProviderCheckRow) *providerCheckView {
 	if check.Mode == "quick" {
 		view.ModeLabel = "快检"
 	}
+	view.Cause = check.CatalogError
+	view.CauseLabel = providerFailureLabel(check.CatalogError)
+	if check.Planned > 0 {
+		remaining := max(0, check.Planned-check.Models)
+		view.Coverage = fmt.Sprintf("本轮实测 %d/%d 个模型", check.Models, check.Planned)
+		if remaining > 0 {
+			view.Coverage += fmt.Sprintf("，%d 个未测", remaining)
+		}
+	} else {
+		view.Coverage = fmt.Sprintf("本轮记录了 %d 个模型结果", check.Models)
+	}
 	switch {
+	case check.Status == "incomplete":
+		view.Summary = view.Coverage + " · 巡检中断"
+	case strings.HasSuffix(check.CatalogError, "已停止本站本轮后续请求"):
+		view.Summary = view.Coverage + " · " + view.CauseLabel
 	case check.CatalogError != "" && check.Models == 0:
-		view.Summary = "模型目录读取失败"
+		view.Summary = "模型目录读取失败 · " + view.CauseLabel
 	case check.CatalogError != "":
-		view.Summary = fmt.Sprintf("目录读取异常，%d/%d 正确", check.Correct, check.Models)
+		view.Summary = view.Coverage + " · " + view.CauseLabel
 	case check.Status == noChatModelsStatus:
 		view.Summary = "无可巡检的对话模型"
 	case check.Models == 0:
@@ -145,6 +181,47 @@ func describeProviderCheck(check store.ProviderCheckRow) *providerCheckView {
 		view.Summary = fmt.Sprintf("%d/%d 正确", check.Correct, check.Models)
 	}
 	return view
+}
+
+func providerFailureLabel(message string) string {
+	match := catalogStatus.FindStringSubmatch(message)
+	if len(match) < 2 {
+		if message == "" {
+			return ""
+		}
+		return message
+	}
+	lower := strings.ToLower(message)
+	switch match[1] {
+	case "401":
+		if strings.Contains(lower, "modelscope") {
+			return "上游拒绝 ModelScope 令牌"
+		}
+		if strings.Contains(lower, "unauthorized client") || strings.Contains(lower, "client detected") {
+			return "上游不接受当前客户端身份"
+		}
+		return "密钥或账户鉴权失败"
+	case "402":
+		if strings.Contains(lower, "insufficient") || strings.Contains(lower, "credit") || strings.Contains(lower, "quota") || strings.Contains(lower, "balance") {
+			return "上游账户余额或额度不足"
+		}
+		return "上游账户付费或用量受限"
+	case "403":
+		if strings.Contains(lower, "banned") || strings.Contains(lower, "被封") {
+			return "上游账号已封禁"
+		}
+		if strings.Contains(lower, "group") && (strings.Contains(lower, "not available") || strings.Contains(lower, "not enabled")) {
+			return "API Key 绑定的模型组未启用或不可用"
+		}
+		if strings.Contains(lower, "version") && (strings.Contains(lower, "client") || strings.Contains(lower, "cli")) {
+			return "客户端版本不符合上游要求"
+		}
+		return "上游访问策略拒绝了请求"
+	case "429":
+		return "上游请求频率或并发限制"
+	default:
+		return "上游 HTTP " + match[1]
+	}
 }
 
 func relTime(t time.Time) string {
@@ -192,14 +269,16 @@ func (c ProviderCard) CheckedWarn() bool {
 
 // ModelRow is the view model for a model in the provider detail table.
 type ModelRow struct {
-	Model      string
-	Vendor     string
-	Status     string
-	Correct    bool
-	LatencyMs  int64
-	Error      string
-	CheckedAt  time.Time
-	QuickCheck bool
+	ProbeFormat string
+	Model       string
+	Vendor      string
+	Status      string
+	Correct     bool
+	LatencyMs   int64
+	Error       string
+	CheckedAt   time.Time
+	QuickCheck  bool
+	LatestCheck bool
 }
 
 // ModelGroup is the view model for a model row in the models page.
@@ -214,6 +293,12 @@ type ModelGroup struct {
 	CCCompat       bool
 	HasFingerprint bool
 	MeetsBaseline  bool
+}
+
+type ModelSummary struct {
+	AvailableRoutes int
+	Fingerprinted   int
+	MeetsBaseline   int
 }
 
 // ModelProviderRow is one provider's data for a specific model.
@@ -273,29 +358,42 @@ type providerDetail struct {
 	CatalogRunAt           time.Time
 	ClientComparison       provider.ClientComparison
 	LatestCheck            *providerCheckView
-	RecentModels           []store.CheckResultRow
+}
+
+type stationRunView struct {
+	Name  string
+	Check *providerCheckView
 }
 
 type pageData struct {
-	Run           *store.CheckRun
-	RunResults    []store.CheckResultRow
-	Title         string
-	LastCheckTime string
-	IsChecking    bool
+	RecentRuns      []store.CheckRun
+	RunStations     []stationRunView
+	MissingStations int
+	Run             *store.CheckRun
+	RunResults      []store.CheckResultRow
+	Title           string
+	LastCheckTime   string
+	IsChecking      bool
 	// Dashboard
 	Providers []ProviderCard
+	Counts    map[string]int
 	// Provider detail
 	Provider *providerDetail
 	Models   []ModelRow
 	// Models view
-	ModelGroups []ModelGroup
-	Vendors     []string
+	ModelGroups  []ModelGroup
+	ModelSummary ModelSummary
+	Vendors      []string
 	// Fingerprint view
 	Fingerprints []FingerprintViewRow
+	Plan         store.FingerprintPlan
+	MaxRequests  int
 }
 
 // FingerprintViewRow is the view model for the fingerprint results table.
 type FingerprintViewRow struct {
+	CheckedAt      time.Time
+	Valid          int
 	Answers        []string
 	ProviderName   string
 	Model          string
@@ -322,8 +420,50 @@ func New(cfg *config.AppConfig, st *store.Store, eng *checker.Engine, providers 
 			return float64(a) / b
 		},
 
+		"runState": func(state string) string {
+			switch state {
+			case "completed":
+				return "任务已结束"
+			case "partial":
+				return "部分完成"
+			case "cancelled":
+				return "已取消"
+			case "aborted":
+				return "已中断"
+			case "running":
+				return "进行中"
+			default:
+				return state
+			}
+		},
+		"runMode": func(mode string) string {
+			switch mode {
+			case "full":
+				return "全量巡检"
+			case "quick":
+				return "快速巡检"
+			case "fingerprint":
+				return "能力回归"
+			default:
+				return mode
+			}
+		},
 		"relTime":    relTime,
 		"assessment": provider.AssessmentLabel,
+		"wire": func(f string) string {
+			switch f {
+			case "chat":
+				return "Chat"
+			case "responses":
+				return "Responses"
+			case "responses-stream":
+				return "Responses · 流式"
+			case "anthropic":
+				return "Messages"
+			default:
+				return "—"
+			}
+		},
 		"isStale": func(t time.Time) bool {
 			return !t.IsZero() && time.Since(t) > 48*time.Hour
 		},
@@ -412,6 +552,9 @@ func (s *Server) handler() http.Handler {
 	if s.proxy != nil {
 		root.HandleFunc("/v1/chat/completions", s.proxy.HandleChatCompletions())
 		root.HandleFunc("/v1/responses", s.proxy.HandleResponses())
+		root.HandleFunc("GET /v1/responses/{id}", s.proxy.HandleResponseByID(""))
+		root.HandleFunc("DELETE /v1/responses/{id}", s.proxy.HandleResponseByID(""))
+		root.HandleFunc("GET /v1/responses/{id}/input_items", s.proxy.HandleResponseByID("/input_items"))
 		root.HandleFunc("/v1/models", s.proxy.HandleModels())
 
 		mux.HandleFunc("GET /api/v1/proxy/stats", s.handleProxyStats)

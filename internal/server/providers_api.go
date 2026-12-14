@@ -10,17 +10,18 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"relay-monitor/internal/checker"
-	"relay-monitor/internal/clientprofile"
 	"relay-monitor/internal/config"
 	"relay-monitor/internal/provider"
 	"relay-monitor/internal/store"
@@ -28,6 +29,81 @@ import (
 
 func isValidHeaderOverride(value string) bool {
 	return len(value) <= 256 && !strings.ContainsAny(value, "\r\n")
+}
+
+type providerMutation struct {
+	Kind     string            `json:"kind"`
+	OldName  string            `json:"old_name,omitempty"`
+	Provider provider.Provider `json:"provider,omitempty"`
+}
+
+type pendingProviderCommit struct {
+	Providers []provider.Provider `json:"providers"`
+	Mutation  providerMutation    `json:"mutation"`
+}
+
+func pendingProviderPath(path string) string { return path + ".pending" }
+
+func applyProviderMutation(st *store.Store, mutation providerMutation) error {
+	switch mutation.Kind {
+	case "none":
+		return nil
+	case "bind":
+		_, err := st.BindProvider(mutation.OldName, mutation.Provider)
+		if err == nil {
+			return nil
+		}
+		// A name-changing bind may have committed just before a crash, leaving
+		// the old name absent and the new row already durable.
+		key, lookupErr := st.ProviderEvidenceKey(mutation.Provider.Name)
+		if lookupErr == nil && key == mutation.Provider.EvidenceKey() {
+			return nil
+		}
+		return errors.Join(err, lookupErr)
+	case "delete":
+		p, err := st.GetProviderByName(mutation.OldName)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return st.DeleteProvider(p.ID)
+	default:
+		return fmt.Errorf("unknown provider mutation %q", mutation.Kind)
+	}
+}
+
+// RecoverProviderCommit finishes a mutation interrupted between the JSON file
+// and SQLite. Replaying the database mutation is safe, including after a crash
+// that happened just after its transaction committed.
+func RecoverProviderCommit(st *store.Store, path string) error {
+	pending := pendingProviderPath(path)
+	data, err := os.ReadFile(pending)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var commit pendingProviderCommit
+	if err := json.Unmarshal(data, &commit); err != nil {
+		return fmt.Errorf("parse pending provider commit: %w", err)
+	}
+	if err := config.SaveProviders(path, commit.Providers); err != nil {
+		return fmt.Errorf("recover providers file: %w", err)
+	}
+	if err := applyProviderMutation(st, commit.Mutation); err != nil {
+		return fmt.Errorf("recover provider database: %w", err)
+	}
+	return removePendingProviderCommit(pending)
+}
+
+func removePendingProviderCommit(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return config.SyncDirectory(filepath.Dir(path))
 }
 
 func (s *Server) handleGetProviders(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +201,14 @@ func (s *Server) ReloadProviders() error {
 			return err
 		}
 	}
+	names := make([]string, len(next))
+	for i, p := range next {
+		names[i] = p.Name
+	}
+	if err = s.store.DeleteProvidersExcept(names); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	s.publishProvidersLocked(next)
 	s.filePresent = true
 	s.mu.Unlock()
@@ -134,7 +218,7 @@ func (s *Server) ReloadProviders() error {
 
 // Called with s.mu held. Disk is authoritative on restart. Keep its previous
 // generation if the DB projection fails; never publish an uncommitted slice.
-func (s *Server) commitProviders(next []provider.Provider, updateDB func() error) error {
+func (s *Server) commitProviders(next []provider.Provider, mutation providerMutation) error {
 	if s.filePresent {
 		if _, err := os.Stat(s.cfg.ProvidersFile); err != nil {
 			return err
@@ -147,13 +231,32 @@ func (s *Server) commitProviders(next []provider.Provider, updateDB func() error
 			return fmt.Errorf("providers file was edited outside the service")
 		}
 	}
-	if err := config.SaveProviders(s.cfg.ProvidersFile, next); err != nil {
+	journal, err := json.Marshal(pendingProviderCommit{Providers: next, Mutation: mutation})
+	if err != nil {
 		return err
 	}
-	if updateDB != nil {
-		if err := updateDB(); err != nil {
-			return errors.Join(err, config.SaveProviders(s.cfg.ProvidersFile, s.providers))
+	pending := pendingProviderPath(s.cfg.ProvidersFile)
+	if err := config.AtomicWrite(pending, append(journal, '\n'), 0600); err != nil {
+		return err
+	}
+	if err := config.SaveProviders(s.cfg.ProvidersFile, next); err != nil {
+		rollbackErr := config.SaveProviders(s.cfg.ProvidersFile, s.providers)
+		if rollbackErr == nil {
+			rollbackErr = removePendingProviderCommit(pending)
 		}
+		return errors.Join(err, rollbackErr)
+	}
+	if err := applyProviderMutation(s.store, mutation); err != nil {
+		rollbackErr := config.SaveProviders(s.cfg.ProvidersFile, s.providers)
+		if rollbackErr == nil {
+			rollbackErr = removePendingProviderCommit(pending)
+		}
+		return errors.Join(err, rollbackErr)
+	}
+	if err := removePendingProviderCommit(pending); err != nil {
+		// The committed mutation is replay-safe. Keep serving the new generation
+		// and let startup recovery remove the journal if directory sync failed.
+		log.Printf("[providers] committed configuration but could not remove journal: %v", err)
 	}
 	s.publishProvidersLocked(next)
 	s.filePresent = true
@@ -214,10 +317,6 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Duplicate name/hostname check. Fast pre-check on a snapshot so the caller
-	// fails before the slow connectivity probe; the authoritative re-check runs
-	// under the lock at append time, closing the TOCTOU window that FetchModels
-	// opens between check and insert.
 	dupError := func(list []provider.Provider) string {
 		for _, p := range list {
 			if strings.EqualFold(p.Name, name) {
@@ -229,20 +328,8 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 		}
 		return ""
 	}
-	if msg := dupError(s.ProvidersSnapshot()); msg != "" {
-		w.WriteHeader(http.StatusConflict)
-		fmt.Fprint(w, msg)
-		return
-	}
-
-	// Validate connectivity
-	profile := clientprofile.Config{
-		Mode: clientMode, CodexUserAgent: codexUA, CodexOriginator: codexOriginator, ClaudeCodeUserAgent: claudeCodeUA,
-		AnthropicVersion: anthropicVersion, AnthropicBeta: anthropicBeta,
-	}
-	_, err := s.engine.FetchModels(r.Context(), baseURL, apiKey, profile)
-
-	// Add to providers.json
+	// The onboarding check performs discovery once, under the same request
+	// budget as the remaining probes. Saving must never preflight it twice.
 	newProv := provider.Provider{
 		Name: name, BaseURL: baseURL, APIKey: apiKey,
 		AccessToken: accessToken, APIFormat: apiFormat, ClientMode: clientMode,
@@ -258,18 +345,13 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next := append(slices.Clone(s.providers), newProv)
-	saveErr := s.commitProviders(next, func() error { _, err := s.store.BindProvider(name, newProv); return err })
+	saveErr := s.commitProviders(next, providerMutation{Kind: "bind", OldName: name, Provider: newProv})
 	s.mu.Unlock()
 	if saveErr != nil {
 		http.Error(w, "保存失败", http.StatusInternalServerError)
 		return
 	}
-	msg := fmt.Sprintf("已添加 %s", name)
-	if err != nil {
-		msg += fmt.Sprintf(" (连接验证失败: %s, 但已保存)", err)
-	}
-
-	fmt.Fprintf(w, `<div class="result-success">%s <a href="/">返回总览</a></div>`, html.EscapeString(msg))
+	fmt.Fprintf(w, `<div class="result-success">已添加 %s，等待首次巡检。<a href="/">返回总览</a></div>`, html.EscapeString(name))
 
 	// Trigger initial check in background
 	s.jobs.Go(func() { s.RunCheckAndStore(s.workCtx, []provider.Provider{newProv}, "onboarding", checker.ModeFull) })
@@ -286,16 +368,7 @@ func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next := slices.Delete(slices.Clone(s.providers), idx, idx+1)
-	err := s.commitProviders(next, func() error {
-		dp, err := s.store.GetProviderByName(name)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		return s.store.DeleteProvider(dp.ID)
-	})
+	err := s.commitProviders(next, providerMutation{Kind: "delete", OldName: name})
 	s.mu.Unlock()
 	if err != nil {
 		http.Error(w, "删除未保存", 500)
@@ -317,7 +390,7 @@ func (s *Server) changeProvider(w http.ResponseWriter, r *http.Request, rebuild 
 	}
 	next := slices.Clone(s.providers)
 	mutate(&next[idx])
-	err := s.commitProviders(next, nil)
+	err := s.commitProviders(next, providerMutation{Kind: "none"})
 	s.mu.Unlock()
 	if err != nil {
 		http.Error(w, "修改未保存", 500)
@@ -523,13 +596,13 @@ func (s *Server) handleEditProvider(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	needsCheck := p.EvidenceKey() != s.providers[idx].EvidenceKey() && !p.Disabled
-	err := s.commitProviders(next, func() error { _, err := s.store.BindProvider(name, *p); return err })
+	err := s.commitProviders(next, providerMutation{Kind: "bind", OldName: name, Provider: *p})
 	s.mu.Unlock()
 	if err != nil {
 		http.Error(w, "修改未保存", 500)
 		return
 	}
-	if needsCheck && s.engine != nil {
+	if needsCheck && s.engine != nil && r.PostForm.Get("defer_check") != "1" {
 		s.jobs.Go(func() { s.RunCheckAndStore(s.workCtx, []provider.Provider{*p}, "config_change", checker.ModeFull) })
 	}
 	s.rebuildProxyTable()

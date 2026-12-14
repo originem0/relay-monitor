@@ -14,9 +14,9 @@ const (
 	ModeClaudeCode = "claude_code"
 	ModeAuto       = "auto"
 
-	DefaultCodexUserAgent      = "codex_cli_rs/0.144.1"
+	DefaultCodexUserAgent      = "codex_cli_rs/" + fallbackCodexVersion
 	DefaultCodexOriginator     = "codex_cli_rs"
-	DefaultClaudeCodeUserAgent = "claude-code/2.1.205"
+	DefaultClaudeCodeUserAgent = "claude-code/" + fallbackClaudeCodeVersion
 	DefaultAnthropicVersion    = "2023-06-01"
 	DefaultAnthropicBeta       = "claude-code-20250219"
 	DefaultGenericUserAgent    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -92,7 +92,7 @@ func (c Config) ApplyHeaders(req *http.Request, modelID string) {
 	case ModeCodex:
 		ua := c.CodexUserAgent
 		if ua == "" {
-			ua = DefaultCodexUserAgent
+			ua = CodexUserAgent()
 		}
 		originator := c.CodexOriginator
 		if originator == "" {
@@ -103,7 +103,7 @@ func (c Config) ApplyHeaders(req *http.Request, modelID string) {
 	case ModeClaudeCode:
 		ua := c.ClaudeCodeUserAgent
 		if ua == "" {
-			ua = DefaultClaudeCodeUserAgent
+			ua = ClaudeCodeUserAgent()
 		}
 		version := c.AnthropicVersion
 		if version == "" {

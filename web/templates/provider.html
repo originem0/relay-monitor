@@ -1,78 +1,78 @@
 {{template "layout.html" .}}
 {{define "content"}}
-<a href="/" class="back-link">&larr; 返回总览</a>
-
+<div class="provider-page">
 {{$noChat := eq .Provider.Status "no-chat-models"}}
-<div class="provider-header">
-    <h1>{{.Provider.Name}}</h1>
-    {{if .Provider.Disabled}}<span class="status-badge status-unknown" style="background:var(--error);color:#fff">已禁用</span>{{end}}
-    {{if .Provider.RoutePaused}}<span class="status-badge status-unknown" style="background:#c2410c;color:#fff" title="不参与代理路由，但仍在巡检监控">已停用路由</span>{{end}}
-    {{if $noChat}}
-    <span class="status-badge status-unknown" title="已成功读取模型目录">无可巡检的对话模型</span>
-    {{else}}
-    <span class="status-badge status-{{.Provider.Status}}">{{.Provider.Status}}</span>
-    <div class="health-badge {{if ge .Provider.Health 80}}health-good{{else if ge .Provider.Health 50}}health-warn{{else}}health-bad{{end}}">
-        {{.Provider.Health}}
+<div class="provider-links">
+    <a href="/">&larr; 返回总览</a>
+    {{if not $noChat}}<a href="#provider-model-results">查看模型结果 &darr;</a>{{end}}
+    <button type="button" class="btn btn-sm provider-pin{{if .Provider.Pinned}} pinned{{end}}"
+            hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/pin" hx-swap="none" hx-disabled-elt="this">
+        {{if .Provider.Pinned}}<span aria-hidden="true">★</span>取消置顶{{else}}<span aria-hidden="true">☆</span>置顶{{end}}
+    </button>
+</div>
+<section class="provider-hero">
+    <div class="provider-hero-main">
+        <div class="provider-title-line">
+            <h1>{{.Provider.Name}}</h1>
+            {{if $noChat}}
+            <span class="status-badge status-unknown" title="已成功读取模型目录">无可巡检的对话模型</span>
+            {{else}}
+            <span class="status-badge status-{{.Provider.Status}}">{{if eq .Provider.Status "ok"}}正常{{else if eq .Provider.Status "degraded"}}部分可用{{else if eq .Provider.Status "down"}}健康分偏低{{else if eq .Provider.Status "error"}}检测异常{{else if eq .Provider.Status "unknown"}}待检测{{else}}{{.Provider.Status}}{{end}}</span>
+            {{end}}
+            {{if .Provider.Disabled}}<span class="status-badge status-disabled">已禁用</span>{{end}}
+            {{if .Provider.RoutePaused}}<span class="status-badge status-paused" title="不参与代理路由，但仍在巡检监控">路由已暂停</span>{{end}}
+        </div>
+        <div class="provider-url-line"><code>{{.Provider.URL}}</code></div>
+    </div>
+
+    {{if and (not $noChat) (ne .Provider.Status "unknown")}}
+    <div class="provider-health-card {{if ge .Provider.Health 80}}health-good{{else if ge .Provider.Health 50}}health-warn{{else}}health-bad{{end}}">
+        <span>健康评分</span><strong>{{.Provider.Health}}</strong><small>/ 100</small>
     </div>
     {{end}}
-    <button type="button" class="btn btn-sm"
-            id="btn-test-provider"
-            {{if .Provider.Disabled}}disabled aria-describedby="check-feedback"{{else}}
-            hx-post="/api/v1/check/trigger/{{pathSegment .Provider.Name}}"
-            hx-target="#check-feedback"
-            hx-swap="innerHTML"
-            hx-disabled-elt="this"
-            hx-indicator="#check-spinner"{{end}}>
-        测试当前站点模型
-    </button>
-    <span id="check-spinner" class="htmx-indicator" style="font-size:0.85rem;color:var(--accent)">测试中...</span>
-    <button class="btn btn-sm"
-            hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/pin"
-            hx-swap="none">
-        {{if .Provider.Pinned}}取消置顶{{else}}置顶{{end}}
-    </button>
-    <button class="btn btn-sm {{if .Provider.RoutePaused}}btn-primary{{else}}btn-danger{{end}}"
-            hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/pause"
-            hx-swap="none"
-            {{if not .Provider.RoutePaused}}hx-confirm="停用路由后代理不再把流量发给该站点，但巡检仍会继续监控其恢复。确认？"{{end}}>
-        {{if .Provider.RoutePaused}}恢复路由{{else}}停用路由{{end}}
-    </button>
-    <button class="btn btn-sm {{if .Provider.Disabled}}btn-primary{{else}}btn-danger{{end}}"
-            hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/disable"
-            hx-swap="none"
-            {{if not .Provider.Disabled}}hx-confirm="禁用检测会同时停止巡检和代理路由（完全停用）。确认？"{{end}}>
-        {{if .Provider.Disabled}}启用检测{{else}}禁用检测{{end}}
-    </button>
-    <button class="btn btn-sm btn-danger"
-            hx-delete="/api/v1/providers/{{pathSegment .Provider.Name}}"
-            hx-confirm="确认删除 {{.Provider.Name}}?"
-            hx-target="body"
-            hx-swap="innerHTML">
-        删除
-    </button>
-    <span id="check-feedback" role="status">{{if .Provider.Disabled}}启用检测后可测试本站{{end}}</span>
-</div>
 
-<p class="text-dim mb-2">{{.Provider.URL}}</p>
+    <div class="provider-actions">
+        <button type="button" class="btn btn-sm btn-primary"
+                id="btn-test-provider"
+                {{if .Provider.Disabled}}disabled aria-describedby="check-feedback"{{else}}
+                hx-post="/api/v1/check/trigger/{{pathSegment .Provider.Name}}" hx-confirm="这会向本站发起全量巡检并产生用量。继续吗？"
+                hx-target="#check-feedback" hx-swap="innerHTML" hx-disabled-elt="this" hx-indicator="#check-spinner"{{end}}>
+            单站全检
+        </button>
+        {{if not .Provider.Disabled}}
+        <button type="button" class="btn btn-sm" hx-post="/api/v1/check/trigger/{{pathSegment .Provider.Name}}?mode=quick"
+                hx-confirm="将向本站查询目录并按近期需求抽测，可能只查目录。继续吗？"
+                hx-target="#check-feedback" hx-swap="innerHTML" hx-disabled-elt="this" hx-indicator="#check-spinner">单站快检</button>
+        {{end}}
+        <span id="check-spinner" class="htmx-indicator">检测中...</span>
+        <span id="check-feedback" class="provider-feedback" role="status">{{if .Provider.Disabled}}启用检测后可测试本站{{end}}</span>
+        <details class="provider-actions-more">
+            <summary class="btn btn-sm">管理站点</summary>
+            <div class="provider-actions-menu">
+                <button class="btn btn-sm {{if .Provider.RoutePaused}}btn-primary{{else}}btn-danger{{end}}"
+                        hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/pause" hx-swap="none"
+                        {{if not .Provider.RoutePaused}}hx-confirm="停用路由后代理不再把流量发给该站点，但巡检仍会继续监控其恢复。确认？"{{end}}>
+                    {{if .Provider.RoutePaused}}恢复路由{{else}}停用路由{{end}}
+                </button>
+                <button class="btn btn-sm {{if .Provider.Disabled}}btn-primary{{else}}btn-danger{{end}}"
+                        hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/disable" hx-swap="none"
+                        {{if not .Provider.Disabled}}hx-confirm="禁用检测会同时停止巡检和代理路由（完全停用）。确认？"{{end}}>
+                    {{if .Provider.Disabled}}启用检测{{else}}禁用检测{{end}}
+                </button>
+                <button class="btn btn-sm btn-danger" hx-delete="/api/v1/providers/{{pathSegment .Provider.Name}}"
+                        hx-confirm="确认删除 {{.Provider.Name}}?" hx-target="body" hx-swap="innerHTML">删除站点</button>
+            </div>
+        </details>
+    </div>
+</section>
 
 {{with .Provider.LatestCheck}}
-<section class="detail-box mb-2" aria-label="最近巡检">
-    <p><strong>最近巡检</strong> · {{.ModeLabel}} · {{.CheckedAt.Local.Format "01-02 15:04:05 -07:00"}} · {{.Summary}}</p>
-    {{with $.Provider.RecentModels}}
-    <div class="table-wrap">
-        <table class="detail-table">
-            <thead><tr><th>本轮模型</th><th>结果</th><th>错误</th></tr></thead>
-            <tbody>{{range .}}
-                <tr>
-                    <td>{{.Model}}</td>
-                    <td>{{if .Correct}}正确{{else if eq .Status "ok"}}答案错误{{else}}失败{{end}}</td>
-                    <td>{{.ErrorMsg}}</td>
-                </tr>
-            {{end}}</tbody>
-        </table>
-    </div>
-    {{end}}
-</section>
+<details class="provider-advanced" aria-label="最近巡检">
+    <summary>最近巡检 · {{.ModeLabel}} · <time title="{{.CheckedAt.Local.Format "2006-01-02 15:04:05 -07:00"}}">{{.CheckedAt.Local.Format "01-02 15:04"}}</time> · {{.Summary}}</summary>
+    {{if .Cause}}<p><strong>上游原始原因</strong> · {{if .CauseModel}}{{.CauseModel}} · {{end}}{{.Cause}}</p>{{end}}
+    {{if .PlanEstimated}}<p class="text-dim">这条历史记录未保存本轮计划数，未测数按旧完整快照估算。</p>{{end}}
+    <p class="text-dim">{{if and .Models (not $noChat)}}本轮实测已合并到下方结果表。{{end}}<a href="/checks/{{.RunID}}">查看完整巡检记录</a></p>
+</details>
 {{end}}
 
 <details id="provider-diagnostics" class="provider-advanced"{{if .Provider.CatalogFailures}} open{{end}}>
@@ -86,7 +86,7 @@
             {{else if not .Provider.StateUpdatedAt.IsZero}}· 状态更新于 {{.Provider.StateUpdatedAt.Local.Format "01-02 15:04:05"}}{{end}}
         </p>
         <div class="table-wrap">
-            <table class="detail-table">
+            <table class="detail-table catalog-failures">
                 <thead><tr><th>客户端模式</th><th>HTTP 状态</th><th>报错</th></tr></thead>
                 <tbody>{{range .Provider.CatalogFailures}}
                     <tr>
@@ -139,19 +139,16 @@
     </div>
 </details>
 
-<!-- 备注 -->
-<div style="margin-bottom:16px;display:flex;align-items:center;gap:8px">
-    <form style="display:flex;gap:8px;align-items:center;flex:1;max-width:500px"
-          hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/note" hx-swap="none">
-        <input type="text" name="note" value="{{.Provider.Note}}" placeholder="添加备注..." style="flex:1;padding:4px 8px;background:var(--bg-input);border:1px solid var(--border);border-radius:4px;color:var(--text);font-size:0.85rem">
+<section class="provider-configuration">
+    <h2>站点设置</h2>
+    <form class="provider-note-editor" hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/note" hx-swap="none">
+        <input type="text" name="note" value="{{.Provider.Note}}" placeholder="添加备注..." aria-label="站点备注">
         <button type="submit" class="btn btn-sm">保存备注</button>
     </form>
-</div>
 
-<!-- 编辑站点 -->
-<details id="provider-editor" data-credentials-url="/api/v1/providers/{{pathSegment .Provider.Name}}/credentials/" style="margin-bottom:16px">
-    <summary class="text-dim" style="cursor:pointer;font-size:0.85rem">编辑站点信息</summary>
-    <form class="provider-form" style="margin-top:8px"
+<details id="provider-editor" class="provider-advanced" data-credentials-url="/api/v1/providers/{{pathSegment .Provider.Name}}/credentials/">
+    <summary>编辑站点信息</summary>
+    <form class="provider-form"
           method="post" action="/api/v1/providers/{{pathSegment .Provider.Name}}/edit" hx-post="/api/v1/providers/{{pathSegment .Provider.Name}}/edit" hx-swap="none">
         <div class="form-group">
             <label>站名</label>
@@ -220,10 +217,13 @@
             <label>路由优先级 <span class="text-dim">(默认 1.0，设 2.0 = 优先使用，0.5 = 降权)</span></label>
             <input type="text" name="priority" value="{{if .Provider.Priority}}{{printf "%.1f" .Provider.Priority}}{{else}}1.0{{end}}">
         </div>
+        <label><input type="checkbox" name="defer_check" value="1" checked> 修改连接后等下次定时巡检，暂不请求上游</label>
+        <span class="text-dim">更换密钥、地址、客户端模式、协议或出站方式会清除旧的可用模型快照，待下次全量巡检恢复。</span>
         <button type="submit" class="btn btn-primary btn-sm">保存修改</button>
     </form>
 </details>
 
+{{if not .Provider.Disabled}}
 <details class="provider-advanced"
          hx-get="/provider/{{pathSegment .Provider.Name}}/non-chat-models"
          hx-trigger="toggle[event.target.open] queue:none"
@@ -232,43 +232,116 @@
     <summary class="text-dim">显示非对话模型 <span id="non-chat-model-spinner" class="htmx-indicator">读取中…</span></summary>
     <div id="non-chat-model-list" aria-live="polite"></div>
 </details>
+{{end}}
+</section>
 
 {{if not $noChat}}
-{{if .Provider.ResultsRunID}}
-<p class="text-dim mb-2"><strong>模型检测结果</strong> · 上次全量 {{.Provider.ResultsAt.Local.Format "01-02 15:04:05 -07:00"}} · <a href="/checks/{{.Provider.ResultsRunID}}">查看该轮检测</a></p>
+<section class="provider-models" id="provider-model-results">
+    <div class="section-heading">
+        <div>
+            <h2>模型检测结果</h2>
+            {{if .Models}}<p class="text-dim">“本轮”表示最近巡检的结果，其余模型保留上次实测记录。</p>{{end}}
+        </div>
+        <div class="provider-models-meta">
+            {{if .Provider.ResultsRunID}}
+            <a href="/checks/{{.Provider.ResultsRunID}}" title="{{.Provider.ResultsAt.Local.Format "2006-01-02 15:04:05 -07:00"}}">查看完整快照 · {{.Provider.ResultsAt.Local.Format "01-02 15:04"}}</a>
+            {{else}}<span>暂无完整巡检快照</span>{{end}}
+        </div>
+    </div>
+
+    {{with .Provider.LatestCheck}}
+    {{if or (lt .Models .Planned) (eq .Status "incomplete") (and .Cause (ne .Status "ok"))}}
+    <div class="provider-run-warning"><strong>{{.ModeLabel}}{{if or (lt .Models .Planned) (eq .Status "incomplete")}}未完成{{else}}异常{{end}}</strong><span>{{.Coverage}}{{if .CauseLabel}} · {{.CauseLabel}}{{end}}{{if .CauseModel}} · 触发模型 {{.CauseModel}}{{end}}{{if .PlanEstimated}} · 计划数按旧快照估算{{end}}</span></div>
+    {{end}}
+    {{end}}
+
+    {{if .Models}}
+    <div class="provider-model-toolbar">
+        <label class="search-field" for="provider-model-search"><input id="provider-model-search" type="search" aria-label="搜索模型名称" placeholder="搜索模型名称" autocomplete="off"></label>
+        <label class="filter-group" for="provider-model-status"><span>检测状态</span>
+            <select id="provider-model-status">
+                <option value="">全部结果</option>
+                <option value="available">正常响应</option>
+                <option value="correct">回答正确</option>
+                <option value="wrong">响应但答错</option>
+                <option value="unavailable">请求失败</option>
+                <option value="untested">未测试</option>
+            </select>
+        </label>
+        <span id="provider-model-count" class="result-count" aria-live="polite">共 {{len .Models}} 个模型</span>
+    </div>
+
+    <div class="table-wrap provider-model-table-wrap">
+        <table class="provider-model-table">
+            <thead><tr><th>模型</th><th>厂商</th><th>协议</th><th>延迟</th><th>结果</th><th>错误信息</th><th>最近检测</th></tr></thead>
+            <tbody>
+                {{range .Models}}
+                <tr data-provider-model-row data-name="{{.Model}}" data-status="{{.Status}}" data-correct="{{.Correct}}" class="{{if eq .Status "ok"}}{{if .Correct}}row-ok{{else}}row-wrong{{end}}{{else if eq .Status "untested"}}row-untested{{else}}row-error{{end}}">
+                    <td class="provider-model-name">{{.Model}}</td>
+                    <td class="text-dim">{{.Vendor}}</td>
+                    <td><span class="protocol-tag">{{wire .ProbeFormat}}</span></td>
+                    <td class="latency-value">{{if .LatencyMs}}{{printf "%.1f" (divf .LatencyMs 1000.0)}}s{{else}}—{{end}}</td>
+                    <td class="provider-model-result">{{if eq .Status "untested"}}<span class="result-pill result-muted">未测试</span>{{else if eq .Status "ok"}}{{if .Correct}}<span class="result-pill result-good">回答正确</span>{{else}}<span class="result-pill result-warn">响应但答错</span>{{end}}{{else}}<span class="result-pill result-bad">请求失败</span>{{end}}</td>
+                    <td class="provider-model-error">{{if .Error}}<span class="model-error">{{.Error}}</span>{{else}}<span class="text-dim">—</span>{{end}}</td>
+                    <td class="provider-model-time{{if isStale .CheckedAt}} text-err{{end}}"{{if not .CheckedAt.IsZero}} title="{{.CheckedAt.Local.Format "2006-01-02 15:04:05 -07:00"}}"{{end}}>{{relTime .CheckedAt}}{{if .LatestCheck}} <span class="run-tag">本轮{{if .QuickCheck}}快检{{end}}</span>{{else if .QuickCheck}} <span class="run-tag">快检</span>{{end}}</td>
+                </tr>
+                {{end}}
+                <tr id="provider-model-empty" hidden><td colspan="7" class="empty-state">没有符合条件的模型。</td></tr>
+            </tbody>
+        </table>
+    </div>
+    {{else}}
+    <p class="empty-state">暂无模型检测记录。</p>
+    {{end}}
+</section>
 {{end}}
-<div class="table-wrap">
-    <table>
-        <thead>
-            <tr>
-                <th></th>
-                <th>模型</th>
-                <th>厂商</th>
-                <th>延迟</th>
-                <th>结果</th>
-                <th>错误</th>
-                <th>检测</th>
-            </tr>
-        </thead>
-        <tbody>
-            {{range .Models}}
-            <tr class="{{if eq .Status "ok"}}{{if .Correct}}row-ok{{else}}row-wrong{{end}}{{else if eq .Status "untested"}}row-untested{{else}}row-error{{end}}">
-                <td><span class="status-dot {{if eq .Status "ok"}}{{if .Correct}}status-ok{{else}}status-degraded{{end}}{{else if eq .Status "untested"}}status-unknown{{else}}status-down{{end}}"></span></td>
-                <td>{{.Model}}</td>
-                <td class="text-dim">{{.Vendor}}</td>
-                <td>{{if .LatencyMs}}{{printf "%.1f" (divf .LatencyMs 1000.0)}}s{{else}}-{{end}}</td>
-                <td>{{if eq .Status "untested"}}<span class="text-dim">未测试</span>{{else if eq .Status "ok"}}{{if .Correct}}<span class="text-ok">正确</span>{{else}}<span class="text-warn">错误答案</span>{{end}}{{else}}<span class="text-err">失败</span>{{end}}</td>
-                <td>{{if .Error}}<span class="model-error">{{.Error}}</span>{{end}}</td>
-                <td class="text-dim{{if isStale .CheckedAt}} text-err{{end}}"{{if not .CheckedAt.IsZero}} title="{{.CheckedAt.Local.Format "2006-01-02 15:04:05 -07:00"}}"{{end}}>{{relTime .CheckedAt}}{{if .QuickCheck}} · 快检{{end}}</td>
-            </tr>
-            {{end}}
-        </tbody>
-    </table>
-</div>
-{{end}}
+
+<script>
+(() => {
+    const search = document.getElementById('provider-model-search');
+    const status = document.getElementById('provider-model-status');
+    const count = document.getElementById('provider-model-count');
+    const empty = document.getElementById('provider-model-empty');
+    if (!search || !status || !count || !empty) return;
+    const rows = Array.from(document.querySelectorAll('[data-provider-model-row]'));
+    const apply = () => {
+        const query = search.value.trim().toLocaleLowerCase();
+        const filter = status.value;
+        let visible = 0;
+        rows.forEach((row) => {
+            const modelMatches = row.dataset.name.toLocaleLowerCase().includes(query);
+            const rowStatus = row.dataset.status;
+            const statusMatches = !filter ||
+                (filter === 'available' && rowStatus === 'ok') ||
+                (filter === 'correct' && row.dataset.correct === 'true') ||
+                (filter === 'wrong' && rowStatus === 'ok' && row.dataset.correct !== 'true') ||
+                (filter === 'unavailable' && rowStatus === 'error') ||
+                (filter === 'untested' && rowStatus === 'untested');
+            row.hidden = !(modelMatches && statusMatches);
+            if (!row.hidden) visible++;
+        });
+        empty.hidden = visible !== 0;
+        count.textContent = `显示 ${visible} / ${rows.length} 个模型`;
+    };
+    search.addEventListener('input', apply);
+    status.addEventListener('change', apply);
+    apply();
+})();
+</script>
+
 <script>
 (() => {
     const checkFeedback = document.getElementById('check-feedback');
+    const menu = document.querySelector('.provider-actions-more');
+    document.addEventListener('click', (event) => {
+        if (menu.open && !menu.contains(event.target)) menu.open = false;
+    });
+    menu.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+            menu.open = false;
+            menu.querySelector('summary').focus();
+        }
+    });
     checkFeedback.addEventListener('htmx:beforeSwap', (event) => {
         const {xhr} = event.detail;
         if (xhr.status !== 409) return;
@@ -331,4 +404,5 @@
     });
 })();
 </script>
+</div>
 {{end}}

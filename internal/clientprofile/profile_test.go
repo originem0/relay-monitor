@@ -37,6 +37,15 @@ func TestProviderScopedOverridesReplaceVersionedDefaults(t *testing.T) {
 	}
 }
 
+func TestDefaultCodexUserAgentMeetsCurrentRelayMinimum(t *testing.T) {
+	if got := CodexUserAgent(); got != DefaultCodexUserAgent {
+		t.Fatalf("default Codex User-Agent = %q, want fallback %q", got, DefaultCodexUserAgent)
+	}
+	if compareVersions(CurrentVersions().Codex, "0.150.0") < 0 {
+		t.Fatalf("default Codex version %q is below the provider minimum 0.150.0", CurrentVersions().Codex)
+	}
+}
+
 func TestAutoModeResolvesPerModel(t *testing.T) {
 	if got := ResolveMode(ModeAuto, "opus4.8"); got != ModeClaudeCode {
 		t.Fatalf("opus mode = %q", got)

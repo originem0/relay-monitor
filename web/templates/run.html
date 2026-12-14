@@ -1,11 +1,52 @@
 {{template "layout.html" .}}
 {{define "content"}}
-<h1>巡检结果</h1>
-<p>{{.Run.Mode}} · {{.Run.Status}} · {{.Run.StartedAt.Local.Format "2006-01-02 15:04:05 -07:00"}}</p>
-<p>{{.Run.Summary}}</p>
-{{if eq .Run.Status "running"}}<button class="btn" hx-delete="/api/v1/check/runs/{{.Run.ID}}" hx-swap="none">取消本次任务</button>{{end}}
-{{if eq .Run.Mode "fingerprint"}}<p><a href="/fingerprint">查看能力回归结果</a></p>{{else}}
+<header class="overview-head">
+    <div>
+        <h1>{{runMode .Run.Mode}} · {{runState .Run.Status}}</h1>
+        <p>{{.Run.StartedAt.Local.Format "2006-01-02 15:04:05 -07:00"}} · {{.Run.Trigger}} · {{.Run.ID}}</p>
+    </div>
+    {{if eq .Run.Status "running"}}<button class="btn" hx-delete="/api/v1/check/runs/{{.Run.ID}}" hx-swap="none">取消本次任务</button>{{end}}
+</header>
+<p class="mb-2" style="overflow-wrap:anywhere">{{.Run.Summary}}</p>
+{{if or (eq .Run.Mode "full") (eq .Run.Mode "quick")}}
+<h3>站点结果</h3>
+{{if .MissingStations}}<p class="text-dim">本轮有 {{.MissingStations}} 站缺少逐站记录。下方仅展示保留下来的数据。</p>{{end}}
+{{if .RunStations}}
+<div class="table-wrap mb-2"><table>
+    <thead><tr><th>站点</th><th>本轮结果</th><th>实测/计划</th><th>答对</th><th>上游原因</th></tr></thead>
+    <tbody>{{range .RunStations}}
+        <tr>
+            <td><a href="/provider/{{pathSegment .Name}}">{{.Name}}</a></td>
+            {{with .Check}}
+            <td>{{.Summary}}</td><td>{{.Models}}/{{if .Planned}}{{.Planned}}{{else}}未知{{end}}</td><td>{{if .Models}}{{.Correct}}{{else}}—{{end}}</td>
+            <td>{{if .Cause}}{{.Cause}}{{end}}</td>
+            {{end}}
+        </tr>
+    {{end}}</tbody>
+</table></div>
+{{end}}
+{{end}}
+{{if eq .Run.Mode "fingerprint"}}<p><a href="/fingerprint">查看能力回归结果</a></p>
+{{else if .RunResults}}
 {{$roundTrip := or (eq .Run.Mode "responses_tool_roundtrip_auto") (eq .Run.Mode "responses_tool_roundtrip_required")}}
-<table><thead><tr><th>站点</th><th>模型</th><th>检测</th><th>总耗时</th>{{if $roundTrip}}<th>分轮耗时</th>{{end}}</tr></thead>
-<tbody>{{range .RunResults}}<tr><td>{{.ProviderName}}</td><td>{{.Model}}</td><td>{{if .Correct}}通过{{else if .ErrorMsg}}{{if eq .Status "unknown"}}待验证 · {{end}}{{.ErrorMsg}}{{else}}答案不符{{end}}</td><td>{{.LatencyMs}} ms</td>{{if $roundTrip}}<td>{{.Answer}}</td>{{end}}</tr>{{end}}</tbody></table>
-{{end}}{{end}}
+<h3>模型实测</h3>
+<div class="table-wrap mb-2"><table>
+    <thead><tr><th>站点</th><th>模型</th><th>最后尝试协议</th><th>检测</th><th>耗时</th>{{if $roundTrip}}<th>分轮耗时</th>{{end}}</tr></thead>
+    <tbody>{{range .RunResults}}
+        <tr><td>{{.ProviderName}}</td><td>{{.Model}}</td><td>{{wire .ProbeFormat}}</td>
+        <td>{{if .Correct}}通过{{else if .ErrorMsg}}{{if eq .Status "unknown"}}待验证 · {{end}}{{.ErrorMsg}}{{else}}答案不符{{end}}</td>
+        <td>{{.LatencyMs}} ms</td>{{if $roundTrip}}<td>{{.Answer}}</td>{{end}}</tr>
+    {{end}}</tbody>
+</table></div>
+{{else if ne .Run.Status "running"}}<p class="mb-2">本轮没有模型实测记录。</p>{{end}}
+<details class="fingerprint-info" open>
+    <summary>最近任务</summary>
+    <div class="table-wrap"><table>
+        <thead><tr><th>开始时间</th><th>任务</th><th>状态</th><th>站点</th><th>模型</th></tr></thead>
+        <tbody>{{range .RecentRuns}}
+        <tr><td><a href="/checks/{{.ID}}">{{.StartedAt.Local.Format "01-02 15:04:05"}}</a>{{if eq .ID $.Run.ID}} · 当前{{end}}</td>
+            <td>{{runMode .Mode}}</td><td>{{runState .Status}}</td><td>{{.Providers}}</td><td>{{.Models}}</td></tr>
+        {{end}}</tbody>
+    </table></div>
+</details>
+{{end}}

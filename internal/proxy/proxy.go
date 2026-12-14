@@ -10,8 +10,11 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptrace"
+	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,14 +27,22 @@ import (
 
 // Proxy handles reverse-proxy routing of /v1/* requests to the best provider.
 type Proxy struct {
-	cfg      atomic.Pointer[config.ProxyConfig]
-	client   *http.Client
-	table    *RoutingTable
-	breakers *Breakers
-	stats    *Stats
-	owners   responseOwners
-	traces   *TraceCollector
-	warming  atomic.Bool // true while initial check is running
+	cfg                 atomic.Pointer[config.ProxyConfig]
+	client              *http.Client
+	table               *RoutingTable
+	breakers            *Breakers
+	stats               *Stats
+	owners              responseOwners
+	traces              *TraceCollector
+	warming             atomic.Bool // true while initial check is running
+	requests            chan struct{}
+	rateMu              sync.Mutex
+	rateNow             time.Time
+	rateLeft            float64
+	generationMu        sync.RWMutex
+	providerGenerations map[int64]string
+	providerMu          sync.RWMutex
+	providersByID       map[int64]provider.Provider
 }
 
 const (
@@ -51,14 +62,18 @@ const (
 // New creates a Proxy with the given config. The routing table starts empty.
 // traceStore may be nil to disable trace persistence.
 func New(cfg *config.ProxyConfig, client *http.Client, traceStore *store.Store) *Proxy {
+	proxyCfg := normalizeProxyConfig(cfg)
 	p := &Proxy{
 		client: client, owners: responseOwners{store: traceStore},
 		table:    NewRoutingTable(),
 		breakers: NewBreakers(),
 		stats:    NewStats(),
 		traces:   NewTraceCollector(traceStore, defaultRecentSize, defaultMaxKeep),
+		requests: make(chan struct{}, proxyCfg.MaxConcurrentRequests),
+		rateNow:  time.Now(),
+		rateLeft: float64(proxyCfg.MaxRequestsPerMinute),
 	}
-	p.cfg.Store(normalizeProxyConfig(cfg))
+	p.cfg.Store(proxyCfg)
 	if !p.table.Ready() {
 		p.warming.Store(true)
 	}
@@ -75,8 +90,48 @@ func (p *Proxy) Traces() *TraceCollector     { return p.traces }
 
 // RebuildTable rebuilds the routing table from fresh check data.
 func (p *Proxy) RebuildTable(results []store.CheckResultRow, dbProviders []store.ProviderRow, memProviders []provider.Provider, fingerprints map[[2]string]FingerprintScore, capabilities map[int64]map[string]store.CapabilityRow) {
+	byName := make(map[string]provider.Provider, len(memProviders))
+	for _, prov := range memProviders {
+		byName[prov.Name] = prov
+	}
+	nextGenerations := make(map[int64]string, len(memProviders))
+	nextProviders := make(map[int64]provider.Provider, len(memProviders))
+	for _, dbProvider := range dbProviders {
+		if prov, ok := byName[dbProvider.Name]; ok {
+			nextGenerations[dbProvider.ID] = prov.EvidenceKey()
+			nextProviders[dbProvider.ID] = prov
+		}
+	}
+	p.generationMu.Lock()
+	for id, oldGeneration := range p.providerGenerations {
+		if nextGenerations[id] != oldGeneration {
+			p.breakers.ResetProvider(id)
+			p.stats.ResetProvider(id)
+		}
+	}
+	p.providerGenerations = nextGenerations
+	p.generationMu.Unlock()
+	p.providerMu.Lock()
+	p.providersByID = nextProviders
+	p.providerMu.Unlock()
 	p.table.Rebuild(results, dbProviders, memProviders, fingerprints, capabilities)
 	p.warming.Store(false)
+}
+
+func (p *Proxy) providerByID(id int64) (provider.Provider, bool) {
+	p.providerMu.RLock()
+	defer p.providerMu.RUnlock()
+	prov, ok := p.providersByID[id]
+	return prov, ok
+}
+
+func (p *Proxy) generationCurrent(candidate ScoredProvider) bool {
+	p.generationMu.RLock()
+	defer p.generationMu.RUnlock()
+	if len(p.providerGenerations) == 0 {
+		return true // supports an explicitly constructed in-memory routing table
+	}
+	return p.providerGenerations[candidate.ProviderID] == candidate.EvidenceKey
 }
 
 // authMiddleware checks the Bearer token against the configured proxy API key.
@@ -98,8 +153,43 @@ func (p *Proxy) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, 401, "invalid_api_key", "Invalid API key")
 			return
 		}
+		select {
+		case p.requests <- struct{}{}:
+			defer func() { <-p.requests }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "proxy_overloaded", "Proxy request concurrency limit reached")
+			return
+		}
+		if !p.allowRequest(cfg.MaxRequestsPerMinute, time.Now()) {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, "rate_limit", "Proxy request rate limit exceeded")
+			return
+		}
 		next(w, r)
 	}
+}
+
+func (p *Proxy) allowRequest(perMinute int, now time.Time) bool {
+	p.rateMu.Lock()
+	defer p.rateMu.Unlock()
+	if p.rateNow.IsZero() {
+		p.rateNow = now
+		p.rateLeft = float64(perMinute)
+	}
+	if now.Before(p.rateNow) {
+		now = p.rateNow
+	}
+	p.rateLeft += now.Sub(p.rateNow).Seconds() * float64(perMinute) / 60
+	if p.rateLeft > float64(perMinute) {
+		p.rateLeft = float64(perMinute)
+	}
+	p.rateNow = now
+	if p.rateLeft < 1 {
+		return false
+	}
+	p.rateLeft--
+	return true
 }
 
 // HandleChatCompletions proxies POST /v1/chat/completions.
@@ -121,6 +211,62 @@ func (p *Proxy) HandleResponses() http.HandlerFunc {
 			return
 		}
 		p.proxyRequest(w, r, "responses", "/responses")
+	})
+}
+
+// HandleResponseByID proxies stateful Responses operations to the provider that
+// created the response. The operation suffix is empty for GET/DELETE and
+// "/input_items" for the corresponding retrieval endpoint.
+func (p *Proxy) HandleResponseByID(operation string) http.HandlerFunc {
+	return p.authMiddleware(func(w http.ResponseWriter, r *http.Request) {
+		if (operation == "/input_items" && r.Method != http.MethodGet) ||
+			(operation == "" && r.Method != http.MethodGet && r.Method != http.MethodDelete) {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not supported for this response operation")
+			return
+		}
+		id := r.PathValue("id")
+		owner, found, err := p.owners.lookup(id)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "response_owner_unavailable", "Unable to retrieve the response owner")
+			return
+		}
+		if !found {
+			writeError(w, http.StatusConflict, "response_owner_unknown", "Response owner is unknown or expired")
+			return
+		}
+		prov, ok := p.providerByID(owner.ProviderID)
+		if !ok || prov.EvidenceKey() != owner.EvidenceKey {
+			writeError(w, http.StatusConflict, "response_owner_changed", "The original provider configuration has changed")
+			return
+		}
+		upstreamURL := strings.TrimRight(prov.BaseURL, "/") + "/responses/" + url.PathEscape(id) + operation
+		if r.URL.RawQuery != "" {
+			upstreamURL += "?" + r.URL.RawQuery
+		}
+		method := r.Method
+		ctx := provider.WithOutboundProxy(r.Context(), prov.UseOutboundProxy)
+		upstream, err := http.NewRequestWithContext(ctx, method, upstreamURL, nil)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_response_id", "Invalid response identifier")
+			return
+		}
+		upstream.Header.Set("Authorization", "Bearer "+prov.APIKey)
+		prov.ClientProfile().ApplyHeaders(upstream, "")
+		resp, err := p.client.Do(upstream)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "upstream_error", "Unable to reach the response owner")
+			return
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponsesRespBytes+1))
+		if err != nil || int64(len(body)) > maxResponsesRespBytes {
+			writeError(w, http.StatusBadGateway, "upstream_response_too_large", "Response operation exceeded the proxy response limit")
+			return
+		}
+		if method == http.MethodDelete && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			_ = p.owners.forget(id)
+		}
+		_ = writeResponseBytes(w, resp, body)
 	})
 }
 
@@ -269,6 +415,9 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 	}
 
 	for _, candidate := range candidates {
+		if !p.generationCurrent(candidate) {
+			continue
+		}
 		if r.Context().Err() != nil {
 			trace.FinalStatus = "cancelled"
 			return
@@ -338,6 +487,19 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 			LatencyMs:    elapsed,
 			WroteBody:    outcome.wrote,
 		}
+		if !p.generationCurrent(candidate) {
+			permit.release()
+			trace.Attempts = append(trace.Attempts, attemptEntry)
+			if outcome.wrote {
+				trace.FinalStatus = "partial"
+				return
+			}
+			if outcome.result == forwardOK {
+				trace.FinalStatus = "ok"
+				return
+			}
+			continue
+		}
 
 		if r.Context().Err() != nil || outcome.failure == FailureDownstream {
 			permit.release()
@@ -357,9 +519,12 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 		}
 		if outcome.result == forwardOK {
 			permit.success()
-			p.stats.Record(key, elapsed, false)
+			p.stats.Record(key, elapsed, outcome.partial)
 			trace.Attempts = append(trace.Attempts, attemptEntry)
 			trace.FinalStatus = "ok"
+			if outcome.partial {
+				trace.FinalStatus = "partial"
+			}
 			return
 		}
 
@@ -383,6 +548,11 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 		if hosted && (outcome.httpStatus == 0 || outcome.httpStatus == 200 || outcome.httpStatus >= 500) {
 			trace.FinalStatus = "failed"
 			writeError(w, 502, "execution_uncertain", "Upstream execution of hosted tools could not be confirmed")
+			return
+		}
+		if !cfg.RetryUncertain && uncertainExecution(outcome.failure) {
+			trace.FinalStatus = "failed"
+			writeError(w, http.StatusBadGateway, "execution_uncertain", "Upstream execution could not be confirmed, so the request was not replayed")
 			return
 		}
 		log.Printf("[proxy] %s failed on %s (attempt %d/%d), trying next",
@@ -415,6 +585,15 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request, apiFormat, 
 		return
 	}
 	writeError(w, 502, "all_providers_failed", "All providers failed for this request")
+}
+
+func uncertainExecution(failure FailureClass) bool {
+	switch failure {
+	case FailureTimeout, FailureUpstream5xx, FailureProtocolError, FailureStreamIdle, FailureStreamBroken:
+		return true
+	default:
+		return false
+	}
 }
 
 type proxyRequestMeta struct {
@@ -479,6 +658,7 @@ type forwardOutcome struct {
 	retryAfter string
 	result     forwardResult
 	wrote      bool         // true once bytes were written to the client (can't retry)
+	partial    bool         // valid asynchronous or incomplete response, not a finished answer
 	httpStatus int          // upstream HTTP status; 0 if no response was received
 	failure    FailureClass // FailureNone on success
 }
@@ -494,6 +674,7 @@ func (p *Proxy) forwardOne(ctx context.Context, cfg *config.ProxyConfig, url, ap
 	var cancel context.CancelFunc
 	var fbTimer *time.Timer
 	var firstByteTimedOut atomic.Bool
+	var requestWritten atomic.Bool
 	if reqMeta.Stream {
 		reqCtx, cancel = context.WithCancel(ctx)
 		fbTimer = time.AfterFunc(cfg.StreamFirstByteTimeout.Duration, func() {
@@ -505,6 +686,9 @@ func (p *Proxy) forwardOne(ctx context.Context, cfg *config.ProxyConfig, url, ap
 		reqCtx, cancel = context.WithTimeout(ctx, cfg.RequestTimeout.Duration)
 	}
 	defer cancel()
+	reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { requestWritten.Store(true) },
+	})
 
 	upstream, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -531,9 +715,13 @@ func (p *Proxy) forwardOne(ctx context.Context, cfg *config.ProxyConfig, url, ap
 	if err != nil {
 		// Surface a timeout distinctly from other transport failures so the
 		// trace shows the real reason instead of a generic upstream error.
-		fc := FailureUpstream5xx
+		fc := FailureConnect
 		if errors.Is(err, context.DeadlineExceeded) || firstByteTimedOut.Load() {
-			fc = FailureTimeout
+			if requestWritten.Load() {
+				fc = FailureTimeout
+			}
+		} else if requestWritten.Load() {
+			fc = FailureUpstream5xx
 		}
 		log.Printf("[proxy] upstream connect error: %s: %v", url, err)
 		return forwardOutcome{result: forwardRetry, failure: fc}
@@ -579,12 +767,44 @@ func (p *Proxy) forwardOne(ctx context.Context, cfg *config.ProxyConfig, url, ap
 	if err != nil || int64(len(payload)) > maxResponsesRespBytes {
 		return forwardOutcome{result: forwardRetry, httpStatus: 200, failure: FailureProtocolError}
 	}
+	partial := false
 	if apiFormat == "responses" {
 		err = validateResponsesPayload(payload, requiresToolCall(reqMeta.ToolChoice))
+		if err == nil {
+			var status struct{ Status string }
+			if json.Unmarshal(payload, &status) == nil {
+				switch status.Status {
+				case "incomplete", "queued", "in_progress":
+					partial = true
+				}
+			}
+		}
 	} else {
-		var result struct{ Choices []struct{ Message *struct{} } }
+		var result struct {
+			Choices []struct {
+				Message *struct {
+					Content      json.RawMessage   `json:"content"`
+					ToolCalls    []json.RawMessage `json:"tool_calls"`
+					FunctionCall json.RawMessage   `json:"function_call"`
+					Refusal      json.RawMessage   `json:"refusal"`
+					Audio        json.RawMessage   `json:"audio"`
+					Reasoning    json.RawMessage   `json:"reasoning_content"`
+				} `json:"message"`
+			}
+		}
 		if err = json.Unmarshal(payload, &result); err == nil && (len(result.Choices) == 0 || result.Choices[0].Message == nil) {
 			err = errors.New("missing chat completion message")
+		}
+		if err == nil {
+			message := result.Choices[0].Message
+			hasContent := len(message.Content) > 0 && string(message.Content) != "null"
+			hasFunction := len(message.ToolCalls) > 0 || len(message.FunctionCall) > 0 && string(message.FunctionCall) != "null"
+			hasOther := len(message.Refusal) > 0 && string(message.Refusal) != "null" ||
+				len(message.Audio) > 0 && string(message.Audio) != "null" ||
+				len(message.Reasoning) > 0 && string(message.Reasoning) != "null"
+			if !hasContent && !hasFunction && !hasOther {
+				err = errors.New("chat completion message has no output")
+			}
 		}
 	}
 	if err != nil {
@@ -600,7 +820,7 @@ func (p *Proxy) forwardOne(ctx context.Context, cfg *config.ProxyConfig, url, ap
 	if err != nil {
 		return forwardOutcome{result: forwardDone, wrote: true, httpStatus: 200, failure: FailureDownstream}
 	}
-	return forwardOutcome{result: forwardOK, wrote: true, httpStatus: 200}
+	return forwardOutcome{result: forwardOK, wrote: true, partial: partial, httpStatus: 200}
 }
 
 func (p *Proxy) pipeResponsesStream(w http.ResponseWriter, resp *http.Response, cfg *config.ProxyConfig, required bool) (forwardResult, bool, FailureClass) {
@@ -768,6 +988,12 @@ func normalizeProxyConfig(cfg *config.ProxyConfig) *config.ProxyConfig {
 	}
 	if clone.MaxResponsesBodyBytes <= 0 {
 		clone.MaxResponsesBodyBytes = defaultMaxResponsesBodyBytes
+	}
+	if clone.MaxConcurrentRequests <= 0 {
+		clone.MaxConcurrentRequests = 16
+	}
+	if clone.MaxRequestsPerMinute <= 0 {
+		clone.MaxRequestsPerMinute = 120
 	}
 	return &clone
 }

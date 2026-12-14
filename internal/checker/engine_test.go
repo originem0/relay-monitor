@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"relay-monitor/internal/clientprofile"
 	"relay-monitor/internal/provider"
 )
 
@@ -69,8 +71,8 @@ func TestTestProviderCapReportsPlannedCount(t *testing.T) {
 		t.Fatalf("tested %d models but planned %d — run would be judged partial",
 			len(result.Results), result.ModelsPlanned)
 	}
-	if len(*asked) != 3 {
-		t.Fatalf("upstream received %d chat requests, want 3: %v", len(*asked), *asked)
+	if got := uniqueModels(*asked); got != 3 {
+		t.Fatalf("upstream received probes for %d distinct models, want 3: %v", got, *asked)
 	}
 }
 
@@ -89,8 +91,42 @@ func TestTestProviderWithoutCapPlansEveryModel(t *testing.T) {
 		t.Fatalf("planned = %d, found = %d, want both %d",
 			result.ModelsPlanned, result.ModelsFound, len(models))
 	}
-	if len(*asked) != len(models) {
-		t.Fatalf("upstream received %d chat requests, want %d", len(*asked), len(models))
+	if got := uniqueModels(*asked); got != len(models) {
+		t.Fatalf("upstream received probes for %d distinct models, want %d", got, len(models))
+	}
+}
+
+func uniqueModels(models []string) int {
+	seen := make(map[string]struct{}, len(models))
+	for _, model := range models {
+		seen[model] = struct{}{}
+	}
+	return len(seen)
+}
+
+func TestWrongArithmeticSampleGetsIndependentConfirmation(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct{ Messages []struct{ Content string } }
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		answer := "0"
+		if calls.Add(1) > 1 {
+			for _, q := range TestPromptPool {
+				if request.Messages[0].Content == q.Prompt {
+					answer = fmt.Sprint(q.Expected)
+				}
+			}
+		}
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, answer)
+	}))
+	defer upstream.Close()
+	result := (&Engine{Client: upstream.Client()}).TestModel(context.Background(), upstream.URL, "k", "m", "chat", clientprofile.Config{})
+	parts := strings.Split(result.QuestionID, ",")
+	if !result.Correct || result.Status != "ok" || len(parts) != 2 || parts[0] == parts[1] || calls.Load() != 2 || result.QuestionVersion != 1 {
+		t.Fatalf("confirmation result=%+v calls=%d", result, calls.Load())
 	}
 }
 
@@ -127,5 +163,82 @@ func TestTestProviderSkipsNonChatCatalogKinds(t *testing.T) {
 	result := eng.TestProvider(context.Background(), p, ModeFull, func(string) {})
 	if result.Error != "" || result.ModelsFound != 1 || len(result.Results) != 1 || result.Results[0].Model != "legacy-chat" {
 		t.Fatalf("unexpected tested models: %+v", result)
+	}
+}
+
+func TestModelFailuresDoNotStopProviderChecks(t *testing.T) {
+	for _, scenario := range []struct {
+		name              string
+		status            int
+		body              string
+		wantProbeRequests int
+	}{
+		{name: "invalid key", status: http.StatusUnauthorized, body: "Invalid API key", wantProbeRequests: 2},
+		{name: "client identity denied", status: http.StatusUnauthorized, body: "unauthorized client detected", wantProbeRequests: 2},
+		{name: "empty balance", status: http.StatusPaymentRequired, body: "Insufficient credits: account balance is empty", wantProbeRequests: 2},
+		{name: "account banned", status: http.StatusForbidden, body: "User has been banned", wantProbeRequests: 2},
+		{name: "model denied", status: http.StatusForbidden, body: "Model access is not allowed", wantProbeRequests: 2},
+		{name: "account rate limit", status: http.StatusTooManyRequests, body: "Too many requests", wantProbeRequests: 3},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var probes atomic.Int32
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.URL.Path == "/models" {
+					fmt.Fprint(w, `{"data":[{"id":"a"},{"id":"b"}]}`)
+					return
+				}
+				probeNo := probes.Add(1)
+				if scenario.status == http.StatusTooManyRequests {
+					w.Header().Set("Retry-After", "0")
+				}
+				if probeNo == 1 || scenario.status != http.StatusForbidden {
+					http.Error(w, scenario.body, scenario.status)
+					return
+				}
+				var request struct {
+					Messages []struct{ Content string } `json:"messages"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+					return
+				}
+				answer := "42"
+				for _, question := range TestPromptPool {
+					if len(request.Messages) > 0 && request.Messages[0].Content == question.Prompt {
+						answer = fmt.Sprint(question.Expected)
+					}
+				}
+				fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, answer)
+			}))
+			defer srv.Close()
+
+			p := provider.Provider{Name: "mock", BaseURL: srv.URL, APIKey: "k"}
+			result := (&Engine{Client: srv.Client()}).TestProvider(context.Background(), p, ModeFull, func(string) {})
+			if result.ModelsPlanned != 2 || len(result.Results) != 2 || probes.Load() != int32(scenario.wantProbeRequests) {
+				t.Fatalf("result=%+v probes=%d requests=%d", result, probes.Load(), requests.Load())
+			}
+			if result.Error != "" || result.ClearSnapshot {
+				t.Fatalf("model responses must remain per-model results: %+v", result)
+			}
+			if scenario.name == "model denied" && !result.Results[1].Correct {
+				t.Fatalf("the model after a denial was not checked: %+v", result)
+			}
+			if scenario.status == http.StatusTooManyRequests && requests.Load() != 4 {
+				// One catalog read, two model checks, and one bounded 429 retry.
+				t.Fatalf("429 retry and remaining model checks were not both sent, requests=%d", requests.Load())
+			}
+		})
+	}
+}
+
+func TestNonNumericNoticeIsNotRetested(t *testing.T) {
+	for _, notice := range []string{"Access denied", "An account is required. See https://example.org/126"} {
+		up, asked := modelCatalogServer(t, []string{"test"}, notice)
+		res := (&Engine{Client: up.Client()}).TestModel(context.Background(), up.URL, "secret", "test", "chat", clientprofile.Config{})
+		if len(*asked) != 1 || res.Correct || res.Status != "error" || !strings.Contains(res.Error, "未返回有效数值") {
+			t.Fatalf("calls %d result %+v", len(*asked), res)
+		}
 	}
 }

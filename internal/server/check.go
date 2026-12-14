@@ -77,10 +77,13 @@ func responsesCapabilityNeedsRefresh(row store.CapabilityRow) bool {
 
 func summarizeProviderResults(results []checker.TestResult, providerErr string) providerRunSummary {
 	summary := providerRunSummary{
-		Models: len(results),
 		Status: "down",
 	}
 	for _, r := range results {
+		if r.Status == "untested" {
+			continue
+		}
+		summary.Models++
 		if r.Status == "ok" {
 			summary.OK++
 		}
@@ -139,7 +142,7 @@ func selectCapabilityProbeTargets(prov provider.Provider, results []checker.Test
 	seen := make(map[string]bool, len(results))
 	for _, r := range results {
 		d := demand[r.Model]
-		if (!r.Correct && d.StreamTools == 0) || seen[r.Model] {
+		if !r.Correct || seen[r.Model] {
 			continue
 		}
 		seen[r.Model] = true
@@ -206,14 +209,15 @@ func selectCapabilityProbeTargets(prov provider.Provider, results []checker.Test
 	return targets
 }
 
-func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, prov provider.Provider, providerID int64, results []checker.TestResult, demand map[string]provider.ModelDemand) {
+func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, station *checker.Engine, prov provider.Provider, providerID int64, results []checker.TestResult, demand map[string]provider.ModelDemand) {
+	client := station.Client
 	if ctx.Err() != nil {
 		return
 	}
 
 	dbProv, err := s.store.GetProviderByName(prov.Name)
 	if err == nil && dbProv.Platform == "unknown" {
-		if platform := checker.DetectPlatform(ctx, s.engine.Client, prov.BaseURL); platform != "unknown" {
+		if platform := checker.DetectPlatform(ctx, client, prov.BaseURL); platform != "unknown" {
 			if err := s.withCurrentProvider(prov, func() error { return s.store.UpdateProviderPlatform(providerID, platform) }); err != nil {
 				log.Printf("[platform] %s: update error: %v", prov.Name, err)
 			}
@@ -225,7 +229,7 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 	}
 
 	if prov.AccessToken != "" {
-		bi, berr := checker.QueryBalance(ctx, s.engine.Client, prov.BaseURL, prov.AccessToken)
+		bi, berr := checker.QueryBalance(ctx, client, prov.BaseURL, prov.AccessToken)
 		var value *float64
 		reason := ""
 		switch {
@@ -279,7 +283,21 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 			if (required && !target.NeedStreamTools) || (!required && !target.NeedOptionalTools) {
 				continue
 			}
-			ok, _ := checker.ProbeResponsesStreamTools(ctx, s.engine.Client, prov.BaseURL, prov.APIKey, target.Result.Model, prov.ClientProfile(), required)
+			var ok *bool
+			if required {
+				// Required tools are a multi-request client workflow. Probe the
+				// round trip using a bounded shape observed in recent traffic before
+				// recording this as routable evidence.
+				shape, _, shapeErr := s.store.TypicalResponsesWorkload(target.Result.Model, true)
+				if shapeErr != nil {
+					log.Printf("[capability] %s/%s: load required-tool workload: %v", prov.Name, target.Result.Model, shapeErr)
+					continue
+				}
+				report := checker.ProbeToolRoundTrip(ctx, client, prov, target.Result.Model, true, shape)
+				ok = report.Passed
+			} else {
+				ok, _ = checker.ProbeResponsesStreamTools(ctx, client, prov.BaseURL, prov.APIKey, target.Result.Model, prov.ClientProfile(), false)
+			}
 			if ok != nil {
 				err := s.withCurrentProvider(prov, func() error { return s.store.UpsertStreamTools(providerID, target.Result.Model, required, *ok) })
 				if err != nil {
@@ -288,7 +306,7 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 			}
 		}
 		if target.NeedResponses {
-			caps := checker.ProbeResponsesCapabilities(ctx, s.engine.Client, prov.BaseURL, prov.APIKey, target.Result.Model, prov.ClientProfile(), target.Demand.Streaming > 0)
+			caps := checker.ProbeResponsesCapabilities(ctx, client, prov.BaseURL, prov.APIKey, target.Result.Model, prov.ClientProfile(), target.Demand.Streaming > 0)
 			if caps.Basic != nil || caps.Streaming != nil || caps.ToolUse != nil {
 				if err := s.withCurrentProvider(prov, func() error {
 					return s.store.UpsertCapability(providerID, target.Result.Model, "responses", caps.Basic, caps.Streaming, caps.ToolUse)
@@ -298,7 +316,7 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, pro
 			}
 		}
 		if target.NeedChat {
-			caps := checker.ProbeCapabilities(ctx, s.engine.Client, prov.BaseURL, prov.APIKey, target.Result.Model, "chat", prov.ClientProfile())
+			caps := checker.ProbeCapabilities(ctx, client, prov.BaseURL, prov.APIKey, target.Result.Model, "chat", prov.ClientProfile())
 			if caps.Streaming != nil || caps.ToolUse != nil {
 				if err := s.withCurrentProvider(prov, func() error {
 					return s.store.UpsertCapability(providerID, target.Result.Model, "chat", nil, caps.Streaming, caps.ToolUse)
@@ -404,6 +422,11 @@ func authoritativeProviderState(mode checker.CheckMode, pr *checker.ProviderResu
 	if mode != checker.ModeFull || pr == nil {
 		return false, false
 	}
+	if pr.ModelsPlanned > 0 && len(pr.Results) == pr.ModelsPlanned {
+		// Every model in the plan has a row. Rows skipped after a client-profile
+		// refusal are stored as untested, so replacing the snapshot stays honest.
+		return true, true
+	}
 	if pr.Error != "" {
 		// Provider-level failure (DNS, connection refused, auth error, models list empty).
 		// Update the provider's status/error fields so the dashboard shows the problem,
@@ -433,12 +456,17 @@ func authoritativeProviderState(mode checker.CheckMode, pr *checker.ProviderResu
 //   - transient provider failure: leave the snapshot intact (likely a blip).
 func (s *Server) persistProviderResult(runID string, pid int64, pr *checker.ProviderResult, mode checker.CheckMode, checkedAt time.Time) (providerRunSummary, bool, error) {
 	summary := summarizeProviderResults(pr.Results, pr.Error)
+	if pr.Error == "" && len(pr.Results) != pr.ModelsPlanned {
+		summary.Status = "incomplete"
+	}
 	if pr.NoChatModels {
 		summary.Status = noChatModelsStatus
+	} else if mode == checker.ModeQuick && pr.Error == "" && pr.ModelsPlanned == 0 {
+		summary.Status = "catalog-only"
 	}
 	replaceCurrent, updateProvider := authoritativeProviderState(mode, pr)
 	clearCurrent := mode == checker.ModeFull && pr.ClearSnapshot
-	isComplete := replaceCurrent && pr.Error == "" && len(pr.Results) == pr.ModelsPlanned
+	isComplete := replaceCurrent && (pr.NoChatModels || (pr.ModelsPlanned > 0 && len(pr.Results) == pr.ModelsPlanned))
 
 	// An incomplete run is discarded on purpose, but it used to leave no trace at
 	// all: no snapshot change, no status change, no log. From the outside a check
@@ -448,8 +476,8 @@ func (s *Server) persistProviderResult(runID string, pid int64, pr *checker.Prov
 			pr.Provider, len(pr.Results), pr.ModelsPlanned)
 	}
 
-	err := s.store.ApplyProviderCheckEx(
-		runID, pid, toStoreCheckResults(pr.Results), checkedAt,
+	err := s.store.ApplyProviderCheckExWithPlan(
+		runID, pid, toStoreCheckResults(pr.Results), checkedAt, pr.ModelsPlanned,
 		replaceCurrent, isComplete, clearCurrent, updateProvider,
 		summary.Status, summary.Health, summary.ErrorMsg,
 	)
@@ -460,14 +488,17 @@ func toStoreCheckResults(results []checker.TestResult) []store.CheckResultInput 
 	out := make([]store.CheckResultInput, 0, len(results))
 	for _, r := range results {
 		out = append(out, store.CheckResultInput{
-			Model:        r.Model,
-			Vendor:       r.Vendor,
-			Status:       r.Status,
-			Correct:      r.Correct,
-			Answer:       r.Answer,
-			LatencyMs:    r.LatencyMs,
-			ErrorMsg:     r.Error,
-			HasReasoning: r.HasReasoning,
+			ProbeFormat:     r.ProbeFormat,
+			QuestionID:      r.QuestionID,
+			QuestionVersion: r.QuestionVersion,
+			Model:           r.Model,
+			Vendor:          r.Vendor,
+			Status:          r.Status,
+			Correct:         r.Correct,
+			Answer:          r.Answer,
+			LatencyMs:       r.LatencyMs,
+			ErrorMsg:        r.Error,
+			HasReasoning:    r.HasReasoning,
 		})
 	}
 	return out
@@ -591,9 +622,9 @@ func (s *Server) runCheck(ctx context.Context, provs []provider.Provider, mode c
 	}
 
 	var (
-		totalMu                                                     sync.Mutex
-		totalProviders, totalModels, totalOK, totalCorrect, partial int
-		singleSummary                                               string
+		totalMu                                                                       sync.Mutex
+		totalProviders, totalModels, totalOK, totalCorrect, partial, tested, problems int
+		singleSummary                                                                 string
 	)
 
 	logFn := func(msg string) {
@@ -610,7 +641,7 @@ func (s *Server) runCheck(ctx context.Context, provs []provider.Provider, mode c
 	for _, p := range provs {
 		configByName[p.Name] = p
 	}
-	engine.RunCheck(ctx, provs, mode, logFn, func(providerCtx context.Context, pr *checker.ProviderResult) {
+	engine.RunCheck(ctx, provs, mode, logFn, func(providerCtx context.Context, pr *checker.ProviderResult, station *checker.Engine) {
 		pid, ok := provIDs[pr.Provider]
 		if !ok {
 			return
@@ -634,10 +665,16 @@ func (s *Server) runCheck(ctx context.Context, provs []provider.Provider, mode c
 
 		totalMu.Lock()
 		totalProviders++
+		if runSummary.Models > 0 {
+			tested++
+		}
+		if pr.Error != "" {
+			problems++
+		}
 		totalModels += runSummary.Models
 		totalOK += runSummary.OK
 		totalCorrect += runSummary.Correct
-		if len(pr.Results) != pr.ModelsPlanned || (pr.Error != "" && len(pr.Results) > 0) {
+		if len(pr.Results) != pr.ModelsPlanned || pr.Error != "" {
 			partial++
 		}
 		if len(provs) == 1 {
@@ -657,12 +694,14 @@ func (s *Server) runCheck(ctx context.Context, provs []provider.Provider, mode c
 		s.sseHub.Publish(SSEEvent{Type: "provider_done", Data: pr.Provider})
 
 		// Platform detection + balance + capability (lightweight, per provider)
-		s.refreshProviderMetadataAndCapabilities(providerCtx, prov, pid, pr.Results, engine.Demand)
+		if replaceCurrent && runSummary.Correct > 0 && pr.Error == "" {
+			s.refreshProviderMetadataAndCapabilities(providerCtx, station, prov, pid, pr.Results, engine.Demand)
+		}
 	})
 
 	totalMu.Lock()
-	summary := fmt.Sprintf("%d providers, %d models, %d ok, %d correct",
-		totalProviders, totalModels, totalOK, totalCorrect)
+	summary := fmt.Sprintf("记录 %d 站 · %d 站实测模型 · %d 站巡检异常 · %d 个模型中 %d 个响应，%d 个答对",
+		totalProviders, tested, problems, totalModels, totalOK, totalCorrect)
 	totalMu.Unlock()
 	status := "completed"
 	if totalProviders != len(provs) || partial > 0 {
@@ -719,7 +758,16 @@ func (s *Server) handleTriggerSingleCheck(w http.ResponseWriter, r *http.Request
 		http.Error(w, "站点已禁用", http.StatusConflict)
 		return
 	}
-	s.launchManualCheck(w, r, []provider.Provider{*p}, checker.ModeFull)
+	mode := checker.ModeFull
+	switch r.URL.Query().Get("mode") {
+	case "quick":
+		mode = checker.ModeQuick
+	case "", "full":
+	default:
+		http.Error(w, "未知巡检模式", http.StatusBadRequest)
+		return
+	}
+	s.launchManualCheck(w, r, []provider.Provider{*p}, mode)
 }
 
 func (s *Server) launchManualCheck(w http.ResponseWriter, r *http.Request, provs []provider.Provider, mode checker.CheckMode) {
@@ -786,45 +834,33 @@ func (s *Server) handleTriggerFingerprint(w http.ResponseWriter, r *http.Request
 func (s *Server) runFingerprint(ctx context.Context, provs []provider.Provider, runID string) {
 	stations, models := 0, 0
 	status := "completed"
-	// Sync providers to DB
-	provIDs := make(map[string]int64)
-	for _, p := range provs {
-		var id int64
-		err := s.withCurrentProvider(p, func() error { var e error; id, e = s.store.BindProvider(p.Name, p); return e })
-		if err != nil {
-			log.Printf("upsert provider %s: %v", p.Name, err)
-			continue
-		}
-		provIDs[p.Name] = id
-	}
-
 	logFn := func(msg string) {
-		ts := time.Now().Format("15:04:05")
-		log.Printf("[%s] %s", ts, msg)
+		log.Printf("[fingerprint] %s", msg)
 		s.sseHub.Publish(SSEEvent{Type: "check_progress", Data: msg})
 	}
-
-	s.sseHub.Publish(SSEEvent{Type: "check_started", Data: fmt.Sprintf("指纹检测 %d 个站点", len(provs))})
-
-	for i, p := range provs {
+	plan, err := s.store.FingerprintPlan(provs)
+	if err != nil {
+		log.Printf("[fingerprint] plan: %v", err)
+		if err := s.store.AbortCheckRun(runID, "读取巡检记录失败，未发送请求"); err != nil {
+			log.Printf("[fingerprint] abort: %v", err)
+		}
+		s.sseHub.Publish(SSEEvent{Type: "check_completed", Data: "读取巡检记录失败，未发送请求"})
+		return
+	}
+	s.sseHub.Publish(SSEEvent{Type: "check_started", Data: fmt.Sprintf("能力回归 · %d 站 · %d 个模型", plan.Selected, plan.Models)})
+	for i, site := range plan.Stations {
 		if ctx.Err() != nil {
 			break
 		}
-		// Skip disabled providers — fingerprinting follows the same "enabled checks"
-		// gate as RunCheckAndStore. Route-paused providers ARE still fingerprinted so
-		// their recovery stays monitored.
-		if p.Disabled {
-			s.sseHub.Publish(SSEEvent{Type: "check_progress", Data: fmt.Sprintf("[%d/%d] %s 已禁用，跳过", i+1, len(provs), p.Name)})
+		if site.Skip != "" {
 			continue
 		}
-		s.sseHub.Publish(SSEEvent{Type: "check_progress", Data: fmt.Sprintf("[%d/%d] %s 指纹检测中...", i+1, len(provs), p.Name)})
+		p := provs[i]
 		pctx, release := s.beginProvider(ctx, p)
-		results := s.engine.RunFingerprintAll(pctx, p, logFn)
+		results := s.engine.RunFingerprintModels(pctx, p, site.Targets, logFn)
 		release()
-		pid, ok := provIDs[p.Name]
-		if !ok {
-			log.Printf("[fingerprint] %s: no DB id (upsert failed earlier?), skipping store of %d results", p.Name, len(results))
-			continue
+		if len(results) > 0 {
+			stations++
 		}
 		stored := 0
 		for _, fr := range results {
@@ -834,7 +870,7 @@ func (s *Server) runFingerprint(ctx context.Context, provs []provider.Provider, 
 			l3 := fr.Scores["L3"]
 			l4 := fr.Scores["L4"]
 			if err := s.withCurrentProvider(p, func() error {
-				return s.store.InsertFingerprintResult(pid, fr.Model, fr.Vendor,
+				return s.store.InsertFingerprintResult(site.ID, fr.Model, fr.Vendor,
 					fr.TotalScore, l1[0], l2[0], l3[0], l4[0],
 					fr.ExpectedTier, fr.ExpectedMin, fr.Verdict,
 					fr.SelfID.Verdict, fr.SelfID.Detail, string(answersJSON))
@@ -843,21 +879,24 @@ func (s *Server) runFingerprint(ctx context.Context, provs []provider.Provider, 
 				continue
 			}
 			stored++
+			if fr.NetworkErrors > 0 {
+				status = "partial"
+			}
 		}
-		stations++
 		models += stored
-		if stored == 0 || stored != len(results) {
+		if stored != len(site.Targets) {
 			status = "partial"
 		}
-		s.sseHub.Publish(SSEEvent{Type: "provider_done", Data: fmt.Sprintf("%s 指纹完成 (%d/%d 模型已存)", p.Name, stored, len(results))})
+		s.sseHub.Publish(SSEEvent{Type: "provider_done", Data: fmt.Sprintf("%s 指纹完成 (%d/%d 模型已存)", p.Name, stored, len(site.Targets))})
 	}
 
 	if ctx.Err() != nil {
 		status = "cancelled"
 	}
-	if err := s.store.EndCheckRun(runID, status, stations, models, 0, 0, fmt.Sprintf("%d 个能力样本", models)); err != nil {
+	summary := fmt.Sprintf("入选 %d 站 · 跳过 %d 站 · 已保存 %d/%d 个样本", plan.Selected, len(provs)-plan.Selected, models, plan.Models)
+	if err := s.store.EndCheckRun(runID, status, stations, models, 0, 0, summary); err != nil {
 		log.Printf("[fingerprint] finish: %v", err)
 	}
 	s.rebuildProxyTable()
-	s.sseHub.Publish(SSEEvent{Type: "check_completed", Data: "能力回归 · " + status})
+	s.sseHub.Publish(SSEEvent{Type: "check_completed", Data: "能力回归 · " + status + " · " + summary})
 }

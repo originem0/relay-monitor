@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS check_results (
     latency_ms    INTEGER NOT NULL,
     error_msg     TEXT,
     has_reasoning BOOLEAN DEFAULT 0,
+    probe_format TEXT NOT NULL DEFAULT '',
+    question_id TEXT NOT NULL DEFAULT '',
+    question_version INTEGER NOT NULL DEFAULT 0,
     checked_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_cr_prov_model ON check_results(provider_id, model, checked_at);
@@ -50,8 +53,27 @@ CREATE TABLE IF NOT EXISTS latest_provider_checks (
     status        TEXT NOT NULL,
     catalog_error TEXT NOT NULL,
     models_count  INTEGER NOT NULL,
+    planned_count INTEGER NOT NULL DEFAULT 0,
     correct_count INTEGER NOT NULL
 );
+
+-- A catalog failure or an empty quick sample produces no check_results rows.
+-- Keep the run's own observation after the next check replaces the latest one.
+CREATE TABLE IF NOT EXISTS provider_check_history (
+    run_id        TEXT NOT NULL REFERENCES check_runs(id) ON DELETE CASCADE,
+    provider_id   INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    checked_at    DATETIME NOT NULL,
+    status        TEXT NOT NULL,
+    catalog_error TEXT NOT NULL,
+    models_count  INTEGER NOT NULL,
+    planned_count INTEGER NOT NULL DEFAULT 0,
+    correct_count INTEGER NOT NULL,
+    PRIMARY KEY (run_id, provider_id)
+);
+INSERT OR IGNORE INTO provider_check_history
+    (run_id,provider_id,checked_at,status,catalog_error,models_count,correct_count)
+SELECT run_id,provider_id,checked_at,status,catalog_error,models_count,correct_count
+FROM latest_provider_checks;
 
 CREATE TABLE IF NOT EXISTS current_results (
     provider_id   INTEGER NOT NULL REFERENCES providers(id),
@@ -64,6 +86,9 @@ CREATE TABLE IF NOT EXISTS current_results (
     latency_ms    INTEGER NOT NULL,
     error_msg     TEXT,
     has_reasoning BOOLEAN DEFAULT 0,
+    question_id TEXT NOT NULL DEFAULT '',
+    question_version INTEGER NOT NULL DEFAULT 0,
+    probe_format TEXT NOT NULL DEFAULT '',
     checked_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (provider_id, model)
 );

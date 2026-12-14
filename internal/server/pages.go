@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"relay-monitor/internal/checker"
-
 	"relay-monitor/internal/provider"
 	"relay-monitor/internal/store"
 )
@@ -40,26 +39,101 @@ func providerTier(c ProviderCard) int {
 	}
 }
 
+// The routing snapshot and latest observation can be from different runs.
+// Never interpret a catalog-only quick check as a failed inference request.
+func dashboardOutcome(card ProviderCard) (string, string) {
+	c := card.LatestCheck
+	switch {
+	case card.Disabled:
+		return "disabled", "已禁用"
+	case c == nil:
+		return "unknown", "暂无记录"
+	case time.Since(c.CheckedAt) > 48*time.Hour:
+		return "unknown", "记录已过期"
+	case c.Status == "incomplete":
+		return "unknown", "巡检中断"
+	case c.CatalogError != "":
+		msg := strings.ToLower(c.CatalogError)
+		switch {
+		case strings.HasSuffix(msg, "已停止本站本轮后续请求"):
+			if c.CauseLabel != "" {
+				return "error", c.CauseLabel + " · 已停止"
+			}
+			return "error", "巡检已停止"
+		case strings.Contains(msg, "(403)") && strings.Contains(msg, "banned"):
+			return "error", "403 · 账号被封"
+		case strings.Contains(msg, "(503)") && strings.Contains(msg, "maintenance"):
+			return "error", "503 · 维护中"
+		case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "timed out"):
+			return "error", "目录超时"
+		case strings.Contains(msg, "lookup ") || strings.Contains(msg, "no such host"):
+			return "error", "DNS 解析失败"
+		case strings.Contains(msg, "certificate"):
+			return "error", "证书异常"
+		case strings.Contains(msg, "models list empty"):
+			return "error", "目录为空"
+		}
+		for _, part := range strings.Split(c.CatalogError, "; ") {
+			part = strings.TrimPrefix(strings.TrimPrefix(part, "codex: "), "claude_code: ")
+			if m := catalogStatus.FindStringSubmatch(part); len(m) > 1 {
+				switch m[1] {
+				case "401":
+					return "error", "401 · 鉴权失败"
+				case "402":
+					return "error", "402 · 付费限制"
+				case "403":
+					return "error", "403 · 拒绝访问"
+				case "429":
+					return "error", "429 · 请求限流"
+				default:
+					return "error", "目录 HTTP " + m[1]
+				}
+			}
+		}
+		return "error", "目录异常"
+	case c.Status == noChatModelsStatus:
+		return "catalog", "无对话模型"
+	case c.Models == 0:
+		return "catalog", "仅查目录"
+	case c.Correct == 0:
+		return "failed", "模型未通过"
+	case c.Correct < c.Models:
+		return "passed", "部分通过"
+	default:
+		return "passed", "全部通过"
+	}
+}
+
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	data := s.basePageData("总览")
+	data.Counts = make(map[string]int)
 
 	// Build provider cards from DB
 	dbProviders, err := s.store.GetProviders()
 	if err != nil {
 		log.Printf("[dashboard] load providers failed: %v", err)
+		http.Error(w, "读取站点失败", 500)
+		return
 	}
 	latestResults, err := s.store.GetLatestResults()
 	if err != nil {
 		log.Printf("[dashboard] load results failed: %v", err)
+		http.Error(w, "读取全量结果失败", 500)
+		return
 	}
 	checks, err := s.store.LatestProviderChecks(0)
 	if err != nil {
 		log.Printf("[dashboard] load recent checks: %v", err)
+		http.Error(w, "读取最近巡检失败", 500)
+		return
 	}
 
 	// Group results by provider
 	provResults := make(map[int64][]store.CheckResultRow)
 	for _, cr := range latestResults {
+		if provider.ShouldSkip(cr.Model) {
+			continue
+		}
 		provResults[cr.ProviderID] = append(provResults[cr.ProviderID], cr)
 	}
 
@@ -74,19 +148,41 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		card := ProviderCard{
-			Name:         dp.Name,
-			Status:       dp.Status,
-			Platform:     dp.Platform,
-			URL:          dp.BaseURL,
-			Health:       int(dp.Health),
-			BalanceError: dp.BalanceError, BalanceUpdated: dp.BalanceCheckedAt.Time,
-			ErrorMsg:    dp.LastError,
-			LatestCheck: describeProviderCheck(checks[dp.ID]),
+			Name:           dp.Name,
+			Status:         dp.Status,
+			Platform:       dp.Platform,
+			URL:            dp.BaseURL,
+			Health:         int(dp.Health),
+			BalanceError:   dp.BalanceError,
+			BalanceUpdated: dp.BalanceCheckedAt.Time,
+			ErrorMsg:       dp.LastError,
+			LatestCheck:    s.dashboardProviderCheck(checks[dp.ID], dp.ID),
 		}
 		if check := card.LatestCheck; check != nil && check.Status != "" {
-			card.ErrorMsg = check.CatalogError
+			card.ErrorMsg = check.Cause
+			if card.ErrorMsg == "" {
+				card.ErrorMsg = check.CatalogError
+			}
 		}
 		if meta, ok := provMeta[dp.Name]; ok {
+			card.Client = provider.NormalizeClientMode(meta.ClientMode)
+			switch card.Client {
+			case provider.ClientModeAuto:
+				card.Client = "自动"
+			case provider.ClientModeClaudeCode:
+				card.Client = "Claude Code"
+			case provider.ClientModeCodex:
+				card.Client = "Codex"
+			default:
+				card.Client = "通用 · Chat"
+				if meta.APIFormat == "responses" {
+					card.Client = "通用 · Responses"
+				}
+			}
+			card.Egress = "直连"
+			if meta.UseOutboundProxy {
+				card.Egress = "代理"
+			}
 			card.Pinned = meta.Pinned
 			card.Note = meta.Note
 			card.HasAccessToken = meta.AccessToken != ""
@@ -106,7 +202,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 				if cr.Correct {
 					card.ModelsOK++
 				}
-				if cr.LatencyMs > 0 {
+				if cr.Status == "ok" && cr.LatencyMs > 0 {
 					totalLatency += cr.LatencyMs
 					latencyCount++
 				}
@@ -115,23 +211,22 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if latencyCount > 0 {
-				card.AvgLatencyMs = float64(totalLatency) / float64(latencyCount) / 1000.0
+				card.AvgSeconds = float64(totalLatency) / float64(latencyCount) / 1000.0
 			}
 		}
+		card.Group, card.Outcome = dashboardOutcome(card)
+		data.Counts[card.Group]++
 		data.Providers = append(data.Providers, card)
 	}
 
-	// Sort into availability tiers, then within each tier. The provider-level
-	// health field gets zeroed on a failed check (e.g. a models-list timeout),
-	// which would otherwise dump a station that still has fresh usable models
-	// (a transient provider failure keeps the snapshot — see persistProviderResult)
-	// into the same bucket as never-worked dead stations and stale zombies, sorted
-	// by name. Tiering on "fresh usable models" instead keeps a temporarily-down
-	// station visible above the truly dead ones. Pinned always floats to the top.
+	// Pinning is a dashboard preference independent of whether checks are enabled.
 	sort.Slice(data.Providers, func(i, j int) bool {
 		a, b := data.Providers[i], data.Providers[j]
 		if a.Pinned != b.Pinned {
 			return a.Pinned
+		}
+		if a.Disabled != b.Disabled {
+			return !a.Disabled
 		}
 		if ta, tb := providerTier(a), providerTier(b); ta != tb {
 			return ta < tb
@@ -141,6 +236,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 		if a.ModelsOK != b.ModelsOK {
 			return a.ModelsOK > b.ModelsOK
+		}
+		if a.CheckedAt.Equal(b.CheckedAt) {
+			return a.Name < b.Name
 		}
 		return a.CheckedAt.After(b.CheckedAt)
 	})
@@ -160,7 +258,7 @@ func ccCompatible(p provider.Provider, model string, c store.CapabilityRow) bool
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
-	data := s.basePageData("模型视图")
+	data := s.basePageData("模型与站点")
 	configured := s.providerMap()
 
 	latestResults, err := s.store.GetLatestResults()
@@ -189,6 +287,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	var order []modelKey
 
 	for _, cr := range latestResults {
+		if provider.ShouldSkip(cr.Model) {
+			continue
+		}
 		if _, ok := configured[cr.ProviderName]; !ok {
 			continue
 		}
@@ -257,6 +358,13 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		mg.CCCompat = anyCC
+		data.ModelSummary.AvailableRoutes += mg.AvailableCount
+		if mg.HasFingerprint {
+			data.ModelSummary.Fingerprinted++
+		}
+		if mg.MeetsBaseline {
+			data.ModelSummary.MeetsBaseline++
+		}
 
 		data.ModelGroups = append(data.ModelGroups, mg)
 	}
@@ -278,6 +386,38 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "models.html", data)
 }
 
+func (s *Server) dashboardProviderCheck(check store.ProviderCheckRow, providerID int64) *providerCheckView {
+	view := describeProviderCheck(check)
+	if view == nil || view.Models == 0 {
+		return view
+	}
+	results, err := s.store.ProviderRunResults(view.RunID, providerID)
+	if err != nil {
+		log.Printf("[dashboard] load check models for provider %d: %v", providerID, err)
+		return view
+	}
+	view.Models, view.Correct = 0, 0
+	skipped := false
+	for _, result := range results {
+		if provider.ShouldSkip(result.Model) {
+			skipped = true
+			continue
+		}
+		if result.Status == "untested" {
+			continue
+		}
+		view.Models++
+		if result.Correct {
+			view.Correct++
+		}
+	}
+	if view.Models == 0 && skipped && view.CatalogError == "" {
+		view.Status = noChatModelsStatus
+	}
+	enrichProviderCheckCause(view, results)
+	return view
+}
+
 func (s *Server) handleModelProviders(w http.ResponseWriter, r *http.Request) {
 	model := strings.TrimSpace(r.URL.Query().Get("model"))
 	if model == "" || len(model) > 512 {
@@ -289,6 +429,9 @@ func (s *Server) handleModelProviders(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "failed to load model results", http.StatusInternalServerError)
 		return
+	}
+	if provider.ShouldSkip(model) {
+		latestResults = nil
 	}
 	allCaps, _ := s.store.GetAllCapabilities()
 	fpRows, _ := s.store.GetLatestFingerprints()
@@ -302,7 +445,10 @@ func (s *Server) handleModelProviders(w http.ResponseWriter, r *http.Request) {
 	}
 
 	configured := s.providerMap()
-	latestResults = slices.DeleteFunc(latestResults, func(r store.CheckResultRow) bool { _, ok := configured[r.ProviderName]; return !ok })
+	latestResults = slices.DeleteFunc(latestResults, func(r store.CheckResultRow) bool {
+		_, ok := configured[r.ProviderName]
+		return !ok || provider.ShouldSkip(r.Model)
+	})
 	var bestProvider string
 	var bestLatency int64
 	for _, cr := range latestResults {
@@ -382,6 +528,10 @@ func (s *Server) handleNonChatModels(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if p.Disabled {
+		http.Error(w, "站点已禁用", http.StatusConflict)
+		return
+	}
 	models, err := s.engine.FetchNonChatModels(r.Context(), *p)
 	data := struct {
 		Models     []checker.NonChatModel
@@ -450,9 +600,20 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[provider] load recent check for %s: %v", name, err)
 	}
 	latestCheck := describeProviderCheck(checks[dp.ID])
+	redactCredential := func(value string) string {
+		for _, credential := range []string{provMeta.APIKey, provMeta.AccessToken} {
+			if credential != "" {
+				value = strings.ReplaceAll(value, credential, "[redacted]")
+			}
+		}
+		return value
+	}
 	catalogError := dp.LastError
 	if latestCheck != nil && latestCheck.Status != "" {
 		catalogError = latestCheck.CatalogError
+		if strings.HasSuffix(catalogError, "已停止本站本轮后续请求") {
+			catalogError = ""
+		}
 	}
 	data.Provider = &providerDetail{
 		Name:                   dp.Name,
@@ -496,15 +657,30 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 		data.Provider.Balance = fmt.Sprintf("$%.2f", *dp.LastBalance/provMeta.QuotaUnit())
 	}
 
-	// The full snapshot anchors the display to the active configuration. Recent
-	// quick results replace individual displayed rows without affecting routing.
+	// The complete snapshot anchors the display. Newer quick or incomplete-run
+	// observations replace only the matching rows so the table reflects the latest
+	// evidence without making a partial run authoritative for routing.
 	storedResults, _ := s.store.GetProviderResults(dp.ID)
+	var latestCheckResults []store.CheckResultRow
+	if latestCheck != nil && latestCheck.Planned == 0 && latestCheck.Models > 0 && len(storedResults) > latestCheck.Models {
+		latestCheck.Planned = len(storedResults)
+		latestCheck.PlanEstimated = true
+		latestCheck.Coverage = fmt.Sprintf("本轮记录 %d 个模型结果；旧完整快照含 %d 个模型，历史记录没有保存本轮计划数", latestCheck.Models, len(storedResults))
+		latestCheck.Summary = latestCheck.Coverage + " · " + latestCheck.CauseLabel
+	}
 	resultMap := make(map[string]ModelRow, len(storedResults))
 	addRow := func(cr store.CheckResultRow, quick bool) {
+		if provider.ShouldSkip(cr.Model) {
+			return
+		}
+		isLatestCheck := latestCheck != nil && cr.RunID == latestCheck.RunID
+		if current, ok := resultMap[cr.Model]; ok && current.CheckedAt.After(cr.CheckedAt) && !isLatestCheck {
+			return
+		}
 		resultMap[cr.Model] = ModelRow{
 			Model: cr.Model, Vendor: provider.IdentifyVendor(cr.Model), Status: cr.Status,
-			Correct: cr.Correct, LatencyMs: cr.LatencyMs, Error: cr.ErrorMsg,
-			CheckedAt: cr.CheckedAt, QuickCheck: quick,
+			Correct: cr.Correct, LatencyMs: cr.LatencyMs, Error: redactCredential(cr.ErrorMsg),
+			CheckedAt: cr.CheckedAt, QuickCheck: quick, LatestCheck: isLatestCheck, ProbeFormat: cr.ProbeFormat,
 		}
 	}
 	for _, cr := range storedResults {
@@ -513,6 +689,9 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 			data.Provider.ResultsAt = cr.CheckedAt
 			data.Provider.ResultsRunID = cr.RunID
 		}
+	}
+	if latestCheck != nil && latestCheck.RunID == data.Provider.ResultsRunID {
+		latestCheckResults = storedResults
 	}
 	latestInTable := false
 	if snapshot := data.Provider.ResultsRunID; snapshot != "" {
@@ -523,22 +702,41 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 		for _, cr := range quickResults {
 			addRow(cr, true)
 			latestInTable = latestInTable || (latestCheck != nil && cr.RunID == latestCheck.RunID)
+			if latestCheck != nil && cr.RunID == latestCheck.RunID {
+				latestCheckResults = append(latestCheckResults, cr)
+			}
 		}
 	}
 	if latestCheck != nil && latestCheck.Models > 0 && latestCheck.RunID != data.Provider.ResultsRunID && !latestInTable {
-		data.Provider.RecentModels, err = s.store.ProviderRunResults(latestCheck.RunID, dp.ID)
+		recentResults, err := s.store.ProviderRunResults(latestCheck.RunID, dp.ID)
 		if err != nil {
 			log.Printf("[provider] load recent models for %s: %v", name, err)
+		} else {
+			latestCheckResults = recentResults
+			for _, result := range recentResults {
+				addRow(result, latestCheck.ModeLabel == "快检")
+			}
 		}
+	}
+	enrichProviderCheckCause(latestCheck, latestCheckResults)
+	if latestCheck != nil {
+		latestCheck.CatalogError = redactCredential(latestCheck.CatalogError)
+		latestCheck.Cause = redactCredential(latestCheck.Cause)
+		latestCheck.Summary = redactCredential(latestCheck.Summary)
+		latestCheck.Coverage = redactCredential(latestCheck.Coverage)
+		latestCheck.CauseLabel = redactCredential(latestCheck.CauseLabel)
 	}
 
 	for _, row := range resultMap {
 		data.Models = append(data.Models, row)
 	}
 
-	// Put quick-checked models first, then rank by result and latency.
+	// Put the latest observations first, then rank by result and latency.
 	sort.Slice(data.Models, func(i, j int) bool {
 		a, b := data.Models[i], data.Models[j]
+		if a.LatestCheck != b.LatestCheck {
+			return a.LatestCheck
+		}
 		if a.QuickCheck != b.QuickCheck {
 			return a.QuickCheck
 		}
@@ -556,12 +754,46 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "provider.html", data)
 }
 
+func enrichProviderCheckCause(view *providerCheckView, results []store.CheckResultRow) {
+	if view == nil || view.CatalogError == "" {
+		return
+	}
+	wanted := catalogStatus.FindStringSubmatch(view.CatalogError)
+	for _, result := range results {
+		if result.Status != "error" {
+			continue
+		}
+		found := catalogStatus.FindStringSubmatch(result.ErrorMsg)
+		if len(found) < 2 || len(wanted) > 1 && found[1] != wanted[1] {
+			continue
+		}
+		view.CauseModel = result.Model
+		view.Cause = result.ErrorMsg
+		view.CauseLabel = providerFailureLabel(result.ErrorMsg)
+		view.Summary = view.Coverage + " · " + view.CauseLabel
+		return
+	}
+}
+
 func (s *Server) handleFingerprint(w http.ResponseWriter, r *http.Request) {
 	data := s.basePageData("能力回归")
 
-	rows, _ := s.store.FingerprintReport()
+	plan, err := s.store.FingerprintPlan(s.ProvidersSnapshot())
+	if err != nil {
+		log.Printf("fingerprint plan: %v", err)
+		http.Error(w, "读取抽样计划失败", 500)
+		return
+	}
+	data.Plan = plan
+	data.MaxRequests = plan.Models * (len(checker.FingerprintQuestions) + 1)
+	rows, err := s.store.FingerprintReport()
+	if err != nil {
+		http.Error(w, "读取能力样本失败", 500)
+		return
+	}
 	for _, row := range rows {
 		vr := FingerprintViewRow{
+			CheckedAt:     row.CheckedAt,
 			ProviderName:  row.ProviderName,
 			Model:         row.Model,
 			TotalScore:    row.TotalScore,
@@ -578,8 +810,15 @@ func (s *Server) handleFingerprint(w http.ResponseWriter, r *http.Request) {
 				if ans, ok := answers[q.ID]; ok {
 					if !ans.NetworkError {
 						levelTotals[q.Level]++
+						vr.Valid++
 					}
-					vr.Answers = append(vr.Answers, fmt.Sprintf("%s · %s", q.ID, checker.TruncateRunes(ans.Raw, 500)))
+					result := "答错"
+					if ans.NetworkError {
+						result = "请求失败"
+					} else if ans.Correct {
+						result = "答对"
+					}
+					vr.Answers = append(vr.Answers, fmt.Sprintf("L%d · %s · %s · 期望 %s · 返回 %s", q.Level, q.ID, result, ans.Expected, checker.TruncateRunes(ans.Raw, 500)))
 				}
 			}
 		}
@@ -592,6 +831,8 @@ func (s *Server) handleFingerprint(w http.ResponseWriter, r *http.Request) {
 			vr.L1, vr.L2, vr.L3, vr.L4 = fmt.Sprint(row.L1), fmt.Sprint(row.L2), fmt.Sprint(row.L3), fmt.Sprint(row.L4)
 		}
 		switch {
+		case strings.HasPrefix(row.Verdict, "NETWORK"):
+			vr.VerdictClass = "verdict-untested"
 		case row.Verdict == "GENUINE":
 			vr.VerdictClass = "verdict-good"
 		case row.Verdict == "PLAUSIBLE":
@@ -604,6 +845,7 @@ func (s *Server) handleFingerprint(w http.ResponseWriter, r *http.Request) {
 		data.Fingerprints = append(data.Fingerprints, vr)
 	}
 
+	sort.SliceStable(data.Fingerprints, func(i, j int) bool { return data.Fingerprints[i].CheckedAt.After(data.Fingerprints[j].CheckedAt) })
 	s.render(w, "fingerprint.html", data)
 }
 
@@ -618,6 +860,52 @@ func (s *Server) handleCheckRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := s.basePageData("巡检结果")
+	data.RecentRuns, err = s.store.RecentCheckRuns()
+	if err != nil {
+		http.Error(w, "读取历史记录失败", 500)
+		return
+	}
+	configured := s.providerMap()
+	resultsByProvider := make(map[string][]store.CheckResultRow)
+	redact := func(name, msg string) string {
+		p := configured[name]
+		for _, key := range []string{p.APIKey, p.AccessToken} {
+			if key != "" {
+				msg = strings.ReplaceAll(msg, key, "[redacted]")
+			}
+		}
+		return msg
+	}
+	if run.Mode == "quick" || run.Mode == "full" {
+		checks, err := s.store.RunProviderChecks(run.ID)
+		if err != nil {
+			http.Error(w, "读取站点记录失败", 500)
+			return
+		}
+		for _, c := range checks {
+			c.CatalogError = redact(c.Name, c.CatalogError)
+			data.RunStations = append(data.RunStations, stationRunView{Name: c.Name, Check: describeProviderCheck(c.ProviderCheckRow)})
+		}
+		data.MissingStations = max(0, run.Providers-len(checks))
+	}
+	for name := range configured {
+		if strings.HasPrefix(run.Summary, name+": ") {
+			run.Summary = redact(name, run.Summary)
+		}
+	}
+	for i, r := range results {
+		results[i].ErrorMsg = redact(r.ProviderName, r.ErrorMsg)
+		resultsByProvider[r.ProviderName] = append(resultsByProvider[r.ProviderName], results[i])
+	}
+	for i := range data.RunStations {
+		view := data.RunStations[i].Check
+		if view == nil {
+			continue
+		}
+		view.Cause = redact(data.RunStations[i].Name, view.Cause)
+		enrichProviderCheckCause(view, resultsByProvider[data.RunStations[i].Name])
+		view.Cause = redact(data.RunStations[i].Name, view.Cause)
+	}
 	data.Run = &run
 	data.RunResults = results
 	s.render(w, "run.html", data)

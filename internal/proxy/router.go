@@ -107,8 +107,13 @@ func (rt *RoutingTable) Rebuild(
 	newModels := make(map[string][]ScoredProvider)
 
 	for _, r := range results {
-		// Hard filter: the individual model check must have passed
-		if !r.Correct || r.Status != "ok" {
+		if provider.ShouldSkip(r.Model) {
+			continue
+		}
+		// A successful API response remains available even when one stochastic
+		// arithmetic sample was wrong. Keep it behind passing candidates rather
+		// than turning one answer into a hard availability gate.
+		if r.Status != "ok" {
 			continue
 		}
 
@@ -132,7 +137,9 @@ func (rt *RoutingTable) Rebuild(
 			continue
 		}
 
-		// Score: 0.4 × latency + 0.3 × health + 0.3 × fingerprint
+		// Fingerprints are inexpensive synthetic samples, so they may adjust
+		// priority modestly but cannot establish model identity or truth.
+		// Score: 0.45 × latency + 0.45 × health + 0.10 × fingerprint
 		// Provider-level health feeds into the score as a continuous factor,
 		// NOT as a hard gate. A provider with health=40% gets a lower score
 		// but its individually-correct models still enter the routing table.
@@ -163,9 +170,9 @@ func (rt *RoutingTable) Rebuild(
 				fpScore *= 0.3
 			}
 		}
-		baseScore := 0.4*latencyScore + 0.3*healthScore + 0.3*fpScore
+		baseScore := 0.45*latencyScore + 0.45*healthScore + 0.10*fpScore
 		if fpVerdict == "" {
-			baseScore = (0.4*latencyScore + 0.3*healthScore) / 0.7
+			baseScore = 0.45*latencyScore + 0.45*healthScore
 		}
 		score := baseScore
 
@@ -176,6 +183,9 @@ func (rt *RoutingTable) Rebuild(
 		}
 		score *= priMul
 		score *= providerPenalty
+		if !r.Correct {
+			score *= 0.15
+		}
 
 		effectiveFormat := dp.APIFormat
 		if resolvedClientMode == provider.ClientModeCodex {

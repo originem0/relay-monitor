@@ -96,3 +96,13 @@ func (s *Stats) Snapshot() []StatsSnapshot {
 	}
 	return out
 }
+
+func (s *Stats) ResetProvider(providerID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key := range s.counters {
+		if key.ProviderID == providerID {
+			delete(s.counters, key)
+		}
+	}
+}

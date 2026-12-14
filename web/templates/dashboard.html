@@ -1,64 +1,79 @@
 {{template "layout.html" .}}
 {{define "content"}}
-<div class="search-bar">
-    <input type="text" id="provider-search" placeholder="搜索站点名称或 URL..." oninput="filterProviders(this.value)">
-    <span id="search-count" class="text-dim"></span>
+<header class="overview-head">
+    <div>
+        <h1>最近巡检</h1>
+        <p>按各站最近一次巡检分类。全量结果单独保留，供路由参考。</p>
+    </div>
+    <input type="search" id="provider-search" aria-label="搜索站点" placeholder="搜索名称、网址或备注">
+</header>
+<div class="overview-filters" role="group" aria-label="按最近巡检结果筛选">
+    <button data-filter="all" aria-pressed="true">全部站点 <b>{{len .Providers}}</b></button>
+    <button data-filter="passed" aria-pressed="false">有模型通过 <b>{{index .Counts "passed"}}</b></button>
+    <button data-filter="catalog" aria-pressed="false">仅查目录 <b>{{index .Counts "catalog"}}</b></button>
+    <button data-filter="failed" aria-pressed="false">模型未通过 <b>{{index .Counts "failed"}}</b></button>
+    <button data-filter="error" aria-pressed="false">巡检异常 <b>{{index .Counts "error"}}</b></button>
+    <button data-filter="unknown" aria-pressed="false">待确认 <b>{{index .Counts "unknown"}}</b></button>
+    <button data-filter="disabled" aria-pressed="false">已禁用 <b>{{index .Counts "disabled"}}</b></button>
 </div>
+<p id="search-count" role="status"></p>
 <div class="provider-grid" id="provider-grid">
     {{range .Providers}}
-    {{$noChat := eq .Status "no-chat-models"}}
-    {{$card := .}}
-    <a href="/provider/{{pathSegment .Name}}" class="provider-card{{if .Pinned}} pinned{{end}}{{if .Disabled}} disabled{{end}}" data-name="{{.Name}}" data-url="{{.URL}}"{{if or .Disabled .RoutePaused}} style="opacity:0.5"{{end}}>
+    <a href="/provider/{{pathSegment .Name}}" class="provider-card{{if .Pinned}} pinned{{end}}" data-group="{{.Group}}" data-name="{{.Name}}" data-url="{{.URL}}">
         <div class="provider-card-header">
-            {{if .Pinned}}<span class="pin-icon" title="已置顶">&#9733;</span>{{end}}
-            {{if .Disabled}}<span style="font-size:0.7rem;color:var(--error);margin-right:4px" title="已禁用">&#9940;</span>{{else if .RoutePaused}}<span style="font-size:0.7rem;margin-right:4px" title="已停用路由（仍在巡检）">&#9208;</span>{{else}}<span class="status-dot status-{{if $noChat}}unknown{{else}}{{.Status}}{{end}}"></span>{{end}}
+            {{if .Pinned}}<span class="pin-icon" title="已置顶">★</span>{{end}}
             <span class="provider-name">{{.Name}}</span>
-            {{if and .Platform (ne .Platform "unknown")}}<span class="platform-tag">{{.Platform}}</span>{{end}}
+            <span class="outcome">{{.Outcome}}</span>
         </div>
+        <div class="card-context">{{.Client}} · {{.Egress}}{{if .RoutePaused}} · 路由暂停{{end}}{{if and .Platform (ne .Platform "unknown")}} · {{.Platform}}{{end}}</div>
+        {{if .Disabled}}
+        <p class="card-observation">已停用巡检和路由</p>
+        {{else}}
         {{with .LatestCheck}}
-        <div class="provider-stats" title="{{.CheckedAt.Local.Format "2006-01-02 15:04:05 -07:00"}}">
-            <span>最近巡检 <span class="stat-value">{{relTime .CheckedAt}}</span> · {{.ModeLabel}}</span>
-            {{if or (ne .Mode "full") (not (.CheckedAt.Equal $card.CheckedAt))}}<span>{{.Summary}}</span>{{end}}
+        <div class="card-observation" title="{{.CheckedAt.Local.Format "2006-01-02 15:04:05 -07:00"}}">
+            <span>{{.ModeLabel}} · {{relTime .CheckedAt}}</span>
+            {{if .Models}}<strong>{{.Correct}}/{{.Models}} 正确</strong>{{else if not .CatalogError}}<span>{{.Summary}}</span>{{end}}
         </div>
+        {{else}}<p class="card-observation">等待首次巡检</p>{{end}}
+        {{if .ErrorMsg}}<span class="provider-error" title="{{.ErrorMsg}}">{{.ErrorMsg}}</span>{{end}}
         {{end}}
-        {{if .ErrorMsg}}<div class="provider-error">{{.ErrorMsg}}</div>{{end}}
+        <div class="card-snapshot">
+            <span>全量结果{{if .ModelsTotal}} · <b>{{.ModelsOK}}/{{.ModelsTotal}}</b> 正确{{else}} · 暂无{{end}}</span>
+            {{if .ModelsTotal}}<time class="{{if .CheckedWarn}}text-err{{end}}" title="{{.CheckedAt.Local.Format "2006-01-02 15:04:05 -07:00"}}">{{.CheckedLabel}}</time>{{end}}
+        </div>
         <div class="provider-stats">
-            {{if $noChat}}<span>无可巡检的对话模型</span>{{else}}
-            <span>全量模型 <span class="stat-value">{{.ModelsOK}}/{{.ModelsTotal}}</span> 正确</span>
-            <span>延迟 <span class="stat-value">{{if .AvgLatencyMs}}{{printf "%.1f" .AvgLatencyMs}}s{{else}}-{{end}}</span></span>
-            {{if or (not .LatestCheck) (not (.LatestCheck.CheckedAt.Equal .CheckedAt))}}
-            <span>全量结果 <span class="stat-value{{if .CheckedWarn}} text-err{{end}}">{{.CheckedLabel}}{{if .CheckedWarn}} &#9888;{{end}}</span></span>
-            {{end}}
-            {{end}}
-            {{if .Balance}}<span title="{{if .LowBalance}}余额偏低 · {{end}}上次成功查询 {{relTime .BalanceUpdated}}">余额 <span class="stat-value{{if .LowBalance}} low-balance{{end}}">${{printf "%.2f" (deref .Balance)}}</span></span>{{end}}{{if and .HasAccessToken .BalanceError}}<span class="text-err">{{.BalanceError}}</span>{{end}}
+            {{if .AvgSeconds}}<span>平均耗时 <b>{{printf "%.1f" .AvgSeconds}} s</b></span>{{end}}
+            {{if .Balance}}<span title="上次成功查询 {{relTime .BalanceUpdated}}">余额 <b class="stat-value{{if .LowBalance}} low-balance{{end}}">${{printf "%.2f" (deref .Balance)}}</b></span>{{end}}
+            {{if and .HasAccessToken .BalanceError}}<span class="text-err" title="{{.BalanceError}}">余额暂不可查</span>{{end}}
+            {{if and .ModelsTotal (ne .Status "error")}}<span>健康分 <b>{{.Health}}</b></span>{{end}}
         </div>
-        <div style="display:flex;align-items:center;gap:8px;margin-top:4px">
-            {{if .Note}}<span class="provider-note" style="flex:1">{{.Note}}</span>{{end}}
-            {{if not $noChat}}
-            <div class="health-badge {{if ge .Health 80}}health-good{{else if ge .Health 50}}health-warn{{else}}health-bad{{end}}" style="margin-left:auto">
-                {{.Health}}
-            </div>
-            <span class="health-label">健康分</span>
-            {{end}}
-        </div>
+        {{if .Note}}<span class="provider-note" title="{{.Note}}">{{.Note}}</span>{{end}}
     </a>
-    {{end}}
+    {{else}}<p>尚未配置站点。<a href="/provider/add">添加站点</a></p>{{end}}
 </div>
-
 <script>
-function filterProviders(q) {
-    q = q.toLowerCase();
-    var cards = document.querySelectorAll('#provider-grid .provider-card');
-    var shown = 0;
-    cards.forEach(function(card) {
-        var name = (card.dataset.name || '').toLowerCase();
-        var url = (card.dataset.url || '').toLowerCase();
-        var match = !q || name.indexOf(q) !== -1 || url.indexOf(q) !== -1;
-        card.style.display = match ? '' : 'none';
-        if (match) shown++;
-    });
-    var countEl = document.getElementById('search-count');
-    countEl.textContent = q ? shown + '/' + cards.length : '';
-}
+(() => {
+    const input = document.getElementById('provider-search');
+    const buttons = document.querySelectorAll('[data-filter]');
+    const cards = document.querySelectorAll('#provider-grid .provider-card');
+    const count = document.getElementById('search-count');
+    let filter = 'all';
+    function update() {
+        const q = input.value.trim().toLowerCase();
+        let shown = 0;
+        for (const card of cards) {
+            const text = [card.dataset.name, card.dataset.url, card.querySelector('.provider-note')?.textContent].join(' ');
+            card.hidden = (filter !== 'all' && card.dataset.group !== filter) || !text.toLowerCase().includes(q);
+            if (!card.hidden) shown++;
+        }
+        count.textContent = !q && filter === 'all' ? '' : shown ? '显示 ' + shown + ' 个站点' : '没有匹配的站点';
+    }
+    buttons.forEach(button => button.addEventListener('click', () => {
+        filter = button.dataset.filter;
+        buttons.forEach(b => b.setAttribute('aria-pressed', String(b === button)));
+        update();
+    }));
+    input.addEventListener('input', update);
+})();
 </script>
 {{end}}

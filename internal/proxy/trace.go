@@ -30,6 +30,7 @@ const (
 	FailureBodyTooLarge   FailureClass = "body_too_large"
 	FailureClientError    FailureClass = "client_error"
 	FailureProtocolError  FailureClass = "protocol_error"
+	FailureConnect        FailureClass = "connect_failed"
 	FailureStreamIdle     FailureClass = "stream_idle"
 	FailureStreamBroken   FailureClass = "stream_broken"
 	FailureToolMissing    FailureClass = "tool_call_missing"
@@ -264,6 +265,7 @@ const (
 	defaultChannelSize = 256
 	flushInterval      = time.Second
 	flushBatchSize     = 50
+	flushRetryAttempts = 3
 )
 
 // NewTraceCollector creates a collector. st may be nil for memory-only operation.
@@ -313,11 +315,22 @@ func (tc *TraceCollector) run() {
 			batch = batch[:0]
 			return
 		}
-		if err := tc.store.InsertTraces(batch); err != nil {
-			tc.storeFailed.Add(int64(len(batch)))
-			log.Printf("[trace] insert %d traces failed: %v", len(batch), err)
+		var insertErr error
+		for attempt := 0; attempt < flushRetryAttempts; attempt++ {
+			insertErr = tc.store.InsertTraces(batch)
+			if insertErr == nil {
+				break
+			}
+			if attempt+1 < flushRetryAttempts {
+				time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+			}
 		}
-		totalInserted += int64(len(batch))
+		if insertErr != nil {
+			tc.storeFailed.Add(int64(len(batch)))
+			log.Printf("[trace] insert %d traces failed after %d attempts: %v", len(batch), flushRetryAttempts, insertErr)
+		} else {
+			totalInserted += int64(len(batch))
+		}
 		batch = batch[:0]
 		// Only trim when we've inserted enough to possibly exceed the limit
 		if totalInserted >= int64(tc.maxKeep)/10 {

@@ -158,7 +158,7 @@ func TestToolRoundTripRejectsFalseSuccess(t *testing.T) {
 		{"duplicate tool", true, 1, "fail", "调用次数"},
 		{"first turn cut short", true, 1, "unknown", "协议终态"},
 		{"oversized history", true, 1, "unknown", "预算"},
-		{"missing follow-up", true, 2, "unknown", "HTTP 503"},
+		{"missing follow-up", true, 2, "unknown", "Server error (503)"},
 		{"upstream failure event", true, 2, "unknown", "上游返回失败事件"},
 		{"wrong final answer", true, 2, "fail", "取件码"},
 		{"follow-up cut short", true, 2, "unknown", "工具结果回传"},

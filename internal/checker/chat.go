@@ -127,7 +127,7 @@ func Chat(ctx context.Context, client *http.Client, baseURL, apiKey, modelID, pr
 			OK:      false,
 			Code:    resp.StatusCode,
 			Elapsed: elapsed,
-			Error:   DiagnoseError(resp.StatusCode, bodyStr, apiKey),
+			Error:   diagnoseResponse(resp, bodyStr, apiKey),
 		}, nil
 	}
 
@@ -264,8 +264,8 @@ func DiagnoseError(code int, body string, apiKey string) string {
 		s := body
 		sl := strings.ToLower(s)
 		switch {
-		case strings.Contains(sl, "timed out") || strings.Contains(sl, "timeout"):
-			return "Connection timeout: site may be down or unreachable"
+		case strings.Contains(sl, "deadline exceeded"), strings.Contains(sl, "timed out"), strings.Contains(sl, "timeout"):
+			return "Connection timeout: request did not complete before the deadline"
 		case strings.Contains(sl, "refused"):
 			return "Connection refused: check if URL is correct"
 		case strings.Contains(s, "SSL") || strings.Contains(sl, "certificate"):
@@ -278,27 +278,61 @@ func DiagnoseError(code int, body string, apiKey string) string {
 	}
 
 	truncMsg := TruncateRunes
+	detail := msg
+	if detail == "" {
+		detail = truncMsg(strings.Join(strings.Fields(body), " "), 180)
+	}
+	lowerDetail := strings.ToLower(detail)
 
 	switch code {
 	case 401:
-		detail := truncMsg(msg, 80)
-		if detail == "" {
-			detail = "invalid token"
+		cause := "密钥无效、过期或认证方式不匹配"
+		switch {
+		case strings.Contains(lowerDetail, "modelscope"):
+			cause = "上游要求有效的 ModelScope 令牌"
+		case strings.Contains(lowerDetail, "unauthorized client"), strings.Contains(lowerDetail, "client detected"):
+			cause = "上游拒绝当前客户端身份或请求头"
+		case strings.Contains(lowerDetail, "model") && (strings.Contains(lowerDetail, "permission") || strings.Contains(lowerDetail, "authorized")):
+			cause = "当前密钥没有这个模型的调用权限"
 		}
-		return fmt.Sprintf("Auth failed (401): %s%s", detail, keyHint)
+		if detail == "" {
+			detail = "上游没有提供具体说明"
+		}
+		return fmt.Sprintf("Auth failed (401): %s · %s%s", cause, detail, keyHint)
+	case 402:
+		cause := "上游账户的付费或用量权限受限"
+		if strings.Contains(lowerDetail, "insufficient") || strings.Contains(lowerDetail, "credit") ||
+			strings.Contains(lowerDetail, "quota") || strings.Contains(lowerDetail, "balance") {
+			cause = "上游账户余额或额度不足"
+		}
+		if detail == "" {
+			detail = "上游没有提供具体说明"
+		}
+		return fmt.Sprintf("Payment required (402): %s · %s", cause, detail)
 	case 403:
-		detail := truncMsg(msg, 160)
-		if detail == "" {
-			detail = truncMsg(strings.Join(strings.Fields(body), " "), 160)
+		cause := "上游访问策略拒绝了这次请求"
+		switch {
+		case strings.Contains(lowerDetail, "banned") || strings.Contains(lowerDetail, "被封"):
+			cause = "上游账号已被封禁"
+		case strings.Contains(lowerDetail, "group") && (strings.Contains(lowerDetail, "not available") || strings.Contains(lowerDetail, "not enabled")):
+			cause = "API Key 绑定的模型分组未启用或不可用"
+		case strings.Contains(lowerDetail, "version") && (strings.Contains(lowerDetail, "client") || strings.Contains(lowerDetail, "cli")):
+			cause = "客户端版本不符合上游要求"
+		case strings.Contains(lowerDetail, "model") && (strings.Contains(lowerDetail, "permission") || strings.Contains(lowerDetail, "allowed")):
+			cause = "当前密钥没有这个模型的调用权限"
 		}
 		if detail == "" {
-			detail = "key or client profile may not be allowed for this model/endpoint"
+			detail = "上游没有提供具体说明"
 		}
-		return fmt.Sprintf("Permission denied (403): %s", detail)
+		return fmt.Sprintf("Permission denied (403): %s · %s", cause, detail)
 	case 404:
 		return "Endpoint not found (404): base_url may be incorrect"
 	case 429:
-		return "Rate limited (429): reduce request frequency or retry later"
+		cause := "请求频率、并发或账号用量达到上游限制"
+		if detail == "" {
+			detail = "上游没有提供具体说明"
+		}
+		return fmt.Sprintf("Rate limited (429): %s · %s", cause, detail)
 	case 500, 502, 503:
 		detail := truncMsg(msg, 60)
 		if detail == "" {
@@ -312,4 +346,14 @@ func DiagnoseError(code int, body string, apiKey string) string {
 		}
 		return fmt.Sprintf("HTTP %d: %s", code, detail)
 	}
+}
+
+func diagnoseResponse(resp *http.Response, body, apiKey string) string {
+	detail := DiagnoseError(resp.StatusCode, body, apiKey)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After")); retryAfter != "" {
+			detail += " · Retry-After=" + retryAfter
+		}
+	}
+	return detail
 }

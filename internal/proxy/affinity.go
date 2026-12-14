@@ -61,3 +61,13 @@ func (o *responseOwners) remember(id string, owner store.ResponseOwner) error {
 	o.entries[id] = rememberedResponse{owner: owner, expires: time.Now().Add(30 * 24 * time.Hour)}
 	return nil
 }
+
+func (o *responseOwners) forget(id string) error {
+	if o.store != nil {
+		return o.store.ForgetResponse(id)
+	}
+	o.mu.Lock()
+	delete(o.entries, id)
+	o.mu.Unlock()
+	return nil
+}
