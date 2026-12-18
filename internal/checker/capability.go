@@ -62,13 +62,13 @@ func ProbeCapabilities(ctx context.Context, client *http.Client, baseURL, apiKey
 func ProbeResponsesCapabilities(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config, streamDemand bool) ResponsesCapabilities {
 	mode := profile.ModeFor(modelID)
 	profile = profile.WithMode(mode)
-	basic := probeResponsesBasic(ctx, client, baseURL, apiKey, modelID, profile)
+	basic, streamOnly := probeResponsesBasic(ctx, client, baseURL, apiKey, modelID, profile)
 	if basic == nil {
 		return ResponsesCapabilities{}
 	}
 	if !*basic {
 		caps := ResponsesCapabilities{Basic: basic}
-		if streamDemand {
+		if streamDemand || streamOnly {
 			caps.Streaming = probeResponsesStreaming(ctx, client, baseURL, apiKey, modelID, profile)
 		}
 		return caps
@@ -197,7 +197,7 @@ func probeChatStreaming(ctx context.Context, client *http.Client, baseURL, apiKe
 	return completedStream(resp, "chat")
 }
 
-func probeResponsesBasic(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config) *bool {
+func probeResponsesBasic(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config) (*bool, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -210,7 +210,7 @@ func probeResponsesBasic(ctx context.Context, client *http.Client, baseURL, apiK
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -218,24 +218,28 @@ func probeResponsesBasic(ctx context.Context, client *http.Client, baseURL, apiK
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return classifyCapabilityStatus(resp.StatusCode)
+		body, _, _ := readLimited(resp.Body)
+		if isStreamOnlyRejection(resp.StatusCode, string(body)) {
+			return boolPtr(false), true
+		}
+		return classifyCapabilityStatus(resp.StatusCode), false
 	}
 
 	body, tooLarge, err := readLimited(resp.Body)
 	if err != nil || tooLarge {
-		return nil
+		return nil, false
 	}
 
 	facts, err := responsefmt.InspectPayload(body, false)
 	if err != nil {
-		return boolPtr(false)
+		return boolPtr(false), false
 	}
-	return boolPtr(facts.OutputItems > 0)
+	return boolPtr(facts.OutputItems > 0), false
 }
 
 func probeResponsesToolUse(ctx context.Context, client *http.Client, baseURL, apiKey, modelID string, profile clientprofile.Config) *bool {

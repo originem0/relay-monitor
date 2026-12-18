@@ -67,3 +67,20 @@ func statusFromDiagnostic(message string) int {
 	}
 	return 0
 }
+
+// isStreamOnlyRejection identifies upstream policy errors that explicitly reject
+// non-streaming calls and require stream=true (often returned as HTTP 403).
+func isStreamOnlyRejection(status int, message string) bool {
+	if status != 400 && status != 403 && status != 422 {
+		return false
+	}
+	low := strings.ToLower(message)
+	return strings.Contains(low, "stream=true") ||
+		strings.Contains(low, "stream must be true") ||
+		strings.Contains(low, "stream required") ||
+		strings.Contains(low, "streaming only") ||
+		strings.Contains(low, "only supports streaming") ||
+		strings.Contains(low, "only support streaming") ||
+		strings.Contains(low, "仅支持流式") ||
+		strings.Contains(low, "不支持非流式")
+}

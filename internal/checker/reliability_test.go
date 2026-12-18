@@ -91,6 +91,82 @@ func TestCappedCheckAcceptsStreamingOnlyResponses(t *testing.T) {
 	}
 }
 
+func TestStreamOnly403PolicyFallsBackToResponsesStreamAndReusesInProviderCheck(t *testing.T) {
+	var nonStreamCalls, streamCalls int
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.1-sol"}]}`)
+			return
+		}
+		var body struct {
+			Stream bool
+			Input  json.RawMessage
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		if !body.Stream {
+			nonStreamCalls++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"error":{"code":"batch_processing_not_allowed","message":"本站仅支持流式交互编程（stream=true），不支持非流式同步调用与批处理脚本","type":"permission_error"}}`)
+			return
+		}
+		streamCalls++
+		var prompt string
+		json.Unmarshal(body.Input, &prompt)
+		answer := "hello"
+		for _, q := range TestPromptPool {
+			if q.Prompt == prompt {
+				answer = fmt.Sprint(q.Expected)
+				break
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\ndata: {\"type\":\"response.completed\"}\n\n", answer)
+	}))
+	defer relay.Close()
+
+	eng := &Engine{Client: relay.Client()}
+	p := provider.Provider{Name: "keyruo", BaseURL: relay.URL + "/v1", APIKey: "sk-test", APIFormat: "responses", ClientMode: provider.ClientModeAuto}
+	pr := eng.TestProvider(context.Background(), p, ModeFull, func(string) {})
+	if len(pr.Results) != 2 {
+		t.Fatalf("results=%d, want 2: %+v", len(pr.Results), pr)
+	}
+	for _, r := range pr.Results {
+		if r.Status != "ok" || !r.Correct || r.ProbeFormat != streamFormat {
+			t.Fatalf("unexpected model result: %+v", r)
+		}
+	}
+	if nonStreamCalls != 1 || streamCalls != 2 {
+		t.Fatalf("nonStreamCalls=%d streamCalls=%d, want 1 and 2 (second model should skip non-stream 403)", nonStreamCalls, streamCalls)
+	}
+
+	caps := ProbeResponsesCapabilities(context.Background(), relay.Client(), relay.URL+"/v1", "sk-test", "gpt-6.3-astra", p.ClientProfile(), false)
+	if caps.Basic == nil || *caps.Basic {
+		t.Fatalf("ResponsesBasic=%v, want false when non-stream is rejected by stream-only 403", caps.Basic)
+	}
+	if caps.Streaming == nil || !*caps.Streaming {
+		t.Fatalf("ResponsesStreaming=%v, want true for stream-only relay", caps.Streaming)
+	}
+}
+
+func TestNonStreamOnly403DoesNotTriggerStreamingFallback(t *testing.T) {
+	var calls int
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"error":{"message":"User has been banned"}}`)
+	}))
+	defer relay.Close()
+
+	eng := &Engine{Client: relay.Client()}
+	r := eng.TestModel(context.Background(), relay.URL+"/v1", "sk-test", "gpt-5.4", "responses", clientprofile.Config{Mode: clientprofile.ModeCodex})
+	if r.Status != "error" || calls != 1 {
+		t.Fatalf("banned 403 must not retry as stream: calls=%d result=%+v", calls, r)
+	}
+}
+
 func TestFirstEventAloneIsNotStreamingCapability(t *testing.T) {
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

@@ -180,9 +180,9 @@ func TestResponsesBasicProbeOmitsTemperature(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	got := probeResponsesBasic(context.Background(), upstream.Client(), upstream.URL, "key", "gpt-5.5", clientprofile.Config{Mode: clientprofile.ModeCodex})
-	if got == nil || !*got {
-		t.Fatalf("probe result = %v", got)
+	got, streamOnly := probeResponsesBasic(context.Background(), upstream.Client(), upstream.URL, "key", "gpt-5.5", clientprofile.Config{Mode: clientprofile.ModeCodex})
+	if got == nil || !*got || streamOnly {
+		t.Fatalf("probe result = (%v, %v)", got, streamOnly)
 	}
 }
 

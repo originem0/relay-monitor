@@ -17,11 +17,38 @@ const (
 // Each check has a private request schedule. Status failures stay attached to
 // their model rows, and later model probes continue under the same rate limit.
 type stationTransport struct {
-	next       http.RoundTripper
-	interval   time.Duration
-	mu         sync.Mutex
-	earliest   time.Time
-	retried429 bool
+	next                http.RoundTripper
+	interval            time.Duration
+	mu                  sync.Mutex
+	earliest            time.Time
+	retried429          bool
+	responsesStreamOnly bool
+}
+
+func (e *Engine) stationResponsesStreamOnly() bool {
+	if e == nil || e.Client == nil {
+		return false
+	}
+	t, ok := e.Client.Transport.(*stationTransport)
+	if !ok {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.responsesStreamOnly
+}
+
+func (e *Engine) markStationResponsesStreamOnly() {
+	if e == nil || e.Client == nil {
+		return
+	}
+	t, ok := e.Client.Transport.(*stationTransport)
+	if !ok {
+		return
+	}
+	t.mu.Lock()
+	t.responsesStreamOnly = true
+	t.mu.Unlock()
 }
 
 // ForStation isolates a single station's check from the shared proxy client.

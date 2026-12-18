@@ -299,13 +299,16 @@ func (e *Engine) TestModel(ctx context.Context, baseURL, apiKey, modelID, apiFor
 	profile = profile.WithMode(resolvedMode)
 	effectiveFormat := preferredFormat(modelID, apiFormat, profile)
 	verifiedFormat := effectiveFormat
-	r := e.ask(ctx, baseURL, apiKey, modelID, q.Prompt, effectiveFormat, profile)
+	if effectiveFormat == "responses" && e.stationResponsesStreamOnly() {
+		verifiedFormat = streamFormat
+	}
+	r := e.ask(ctx, baseURL, apiKey, modelID, q.Prompt, verifiedFormat, profile)
 
 	// If failed, try the other format. 404 is included so a model that's gone on
 	// the preferred wire format (e.g. responses) still gets checked on the other
 	// (chat) before being declared dead — capability probing records which format
 	// actually works so routing can stay format-aware.
-	if resolvedMode == provider.ClientModeGeneric && !r.OK && (r.Code == 400 || r.Code == 404) {
+	if resolvedMode == provider.ClientModeGeneric && verifiedFormat != streamFormat && !r.OK && (r.Code == 400 || r.Code == 404) {
 		altFormat := "responses"
 		if effectiveFormat == "responses" {
 			altFormat = "chat"
@@ -315,10 +318,17 @@ func (e *Engine) TestModel(ctx context.Context, baseURL, apiKey, modelID, apiFor
 		verifiedFormat = altFormat
 	}
 
-	// Some providers support only streaming Responses. Verify the same question
-	// through that wire format before excluding a requested model.
-	if !r.OK && (r.Code == 400 || r.Code == 404 || r.Code == 422) && resolvedMode != provider.ClientModeClaudeCode &&
-		(e.Demand[modelID].Responses > 0 || effectiveFormat == "responses" || verifiedFormat == "responses" && strings.Contains(strings.ToLower(r.Error), "stream")) {
+	// Some providers support only streaming Responses (returning 400/404/422, or
+	// 403 with an explicit stream-only policy message). Verify the same question
+	// through streaming Responses before excluding a requested model.
+	streamOnly := isStreamOnlyRejection(r.Code, r.Error)
+	if !r.OK && verifiedFormat != streamFormat && resolvedMode != provider.ClientModeClaudeCode &&
+		((r.Code == 400 || r.Code == 404 || r.Code == 422) &&
+			(e.Demand[modelID].Responses > 0 || effectiveFormat == "responses" || verifiedFormat == "responses" && strings.Contains(strings.ToLower(r.Error), "stream")) ||
+			streamOnly && (e.Demand[modelID].Responses > 0 || effectiveFormat == "responses" || verifiedFormat == "responses")) {
+		if streamOnly && verifiedFormat == "responses" {
+			e.markStationResponsesStreamOnly()
+		}
 		verifiedFormat = streamFormat
 		r = e.ask(ctx, baseURL, apiKey, modelID, q.Prompt, verifiedFormat, profile)
 	}

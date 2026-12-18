@@ -306,7 +306,8 @@ func (s *Server) refreshProviderMetadataAndCapabilities(ctx context.Context, sta
 			}
 		}
 		if target.NeedResponses {
-			caps := checker.ProbeResponsesCapabilities(ctx, client, prov.BaseURL, prov.APIKey, target.Result.Model, prov.ClientProfile(), target.Demand.Streaming > 0)
+			streamDemand := target.Demand.Streaming > 0 || target.Result.ProbeFormat == "responses-stream"
+			caps := checker.ProbeResponsesCapabilities(ctx, client, prov.BaseURL, prov.APIKey, target.Result.Model, prov.ClientProfile(), streamDemand)
 			if caps.Basic != nil || caps.Streaming != nil || caps.ToolUse != nil {
 				if err := s.withCurrentProvider(prov, func() error {
 					return s.store.UpsertCapability(providerID, target.Result.Model, "responses", caps.Basic, caps.Streaming, caps.ToolUse)

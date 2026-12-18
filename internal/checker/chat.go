@@ -312,6 +312,8 @@ func DiagnoseError(code int, body string, apiKey string) string {
 	case 403:
 		cause := "上游访问策略拒绝了这次请求"
 		switch {
+		case isStreamOnlyRejection(code, detail):
+			cause = "上游仅允许流式请求（stream=true）"
 		case strings.Contains(lowerDetail, "banned") || strings.Contains(lowerDetail, "被封"):
 			cause = "上游账号已被封禁"
 		case strings.Contains(lowerDetail, "group") && (strings.Contains(lowerDetail, "not available") || strings.Contains(lowerDetail, "not enabled")):
